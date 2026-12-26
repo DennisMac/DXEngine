@@ -877,7 +877,16 @@ void VisibleFrame::SetupSceneFrame(const mat4& worldToView)
 	Frame.FX = (float)engine->viewport->ViewportWidth();
 	Frame.FY = (float)engine->viewport->ViewportHeight();
 
-	if (engine->render->ViewportRect.Set)
+	if (engine->render->UseOpenXRFov)
+	{
+		Frame.XB = 0;
+		Frame.YB = 0;
+		Frame.X = Device->GetRenderWidth();
+		Frame.Y = Device->GetRenderHeight();
+		Frame.FX = (float)Frame.X;
+		Frame.FY = (float)Frame.Y;
+	}
+	else if (engine->render->ViewportRect.Set)
 	{
 		// A ViewportWindow's frame, and its mirrors', warp zones' and sky's:
 		// the rectangle RenderSubsystem::DrawViewport takes from the window
@@ -936,12 +945,26 @@ void VisibleFrame::SetupSceneFrame(const mat4& worldToView)
 	Frame.PolygonsAtFX15 = true;
 	Frame.ObjectToWorld = mat4::identity();
 	Frame.WorldToView = worldToView;
-	Frame.FovAngle = HorPlusFovAngle(engine->CameraFovAngle, Frame.FX, Frame.FY);
-	float Aspect = Frame.FY / Frame.FX;
-	float RProjZ = (float)std::tan(radians(Frame.FovAngle) * 0.5f);
-	Frame.Projection = mat4::frustum(-RProjZ, RProjZ, -Aspect * RProjZ, Aspect * RProjZ, 1.0f, 32768.0f, handedness::left, clipzrange::zero_positive_w);
-	FrustumTanX = RProjZ;
-	FrustumTanY = Aspect * RProjZ;
+	if (engine->render->UseOpenXRFov)
+	{
+		float tanL = std::tan(engine->render->OpenXRFovLeft);
+		float tanR = std::tan(engine->render->OpenXRFovRight);
+		float tanU = std::tan(engine->render->OpenXRFovUp);
+		float tanD = std::tan(engine->render->OpenXRFovDown);
+		Frame.Projection = mat4::frustum(tanL, tanR, -tanU, -tanD, 1.0f, 32768.0f, handedness::left, clipzrange::zero_positive_w);
+		FrustumTanX = std::max(std::abs(tanL), std::abs(tanR));
+		FrustumTanY = std::max(std::abs(tanU), std::abs(tanD));
+		Frame.FovAngle = degrees(2.0f * std::atan(FrustumTanX));
+	}
+	else
+	{
+		Frame.FovAngle = HorPlusFovAngle(engine->CameraFovAngle, Frame.FX, Frame.FY);
+		float Aspect = Frame.FY / Frame.FX;
+		float RProjZ = (float)std::tan(radians(Frame.FovAngle) * 0.5f);
+		Frame.Projection = mat4::frustum(-RProjZ, RProjZ, -Aspect * RProjZ, Aspect * RProjZ, 1.0f, 32768.0f, handedness::left, clipzrange::zero_positive_w);
+		FrustumTanX = RProjZ;
+		FrustumTanY = Aspect * RProjZ;
+	}
 }
 
 // The walk takes the level's BSP with the movers' polygons the brush tracker

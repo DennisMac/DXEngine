@@ -77,6 +77,9 @@ public:
 
 	bool DebugLayerActive = false;
 
+	// Optional hook (e.g. OpenXR XR_KHR_vulkan_enable2) to create the VkInstance
+	static std::function<VkResult(const VkInstanceCreateInfo*, VkInstance*)> CreateInstanceHook;
+
 	static void CheckVulkanError(VkResult result, const char* text)
 	{
 		if (result >= VK_SUCCESS) return;

@@ -96,7 +96,8 @@ void RenderSubsystem::DrawScene()
 		}
 	}
 	filterClock.reset();
-	mat4 worldToView = Coords::ViewToRenderDev().ToMatrix() * Coords::Rotation(engine->CameraRotation).Inverse().ToMatrix() * Coords::Location(engine->CameraLocation).ToMatrix();
+	Coords camToWorld = UseCustomCameraCoords ? CustomCameraToWorld : Coords::Rotation(engine->CameraRotation);
+	mat4 worldToView = Coords::ViewToRenderDev().ToMatrix() * camToWorld.Inverse().ToMatrix() * Coords::Location(engine->CameraLocation).ToMatrix();
 	SceneFirstFrame = FrameCounter;
 	ProxyScene = SceneFirstFrame;
 	ProxyCandidatesMade = false;
@@ -108,7 +109,7 @@ void RenderSubsystem::DrawScene()
 		int& scene;
 		~ProxySceneEnd() { scene = -1; }
 	} proxySceneEnd{ ProxyScene };
-	MainFrame.Process(engine->CameraLocation, worldToView, Coords::Rotation(engine->CameraRotation));
+	MainFrame.Process(engine->CameraLocation, worldToView, camToWorld);
 	MainView = MainFrame.Frame;
 	MainFrame.Draw();
 	// The render device's Coronas gates the pass, as the original's DrawFrame

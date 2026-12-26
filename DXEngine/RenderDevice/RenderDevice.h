@@ -267,6 +267,9 @@ public:
 	float GetRenderScale() const;
 	int GetRenderWidth() const;
 	int GetRenderHeight() const;
+	int OverrideRenderWidth = 0;
+	int OverrideRenderHeight = 0;
+	virtual void SetOpenXRFov(bool enable, float left, float right, float up, float down) {}
 	// The scene's buffers could not be made at the render size (refused, the
 	// device's error): the render scale a step lower, each step half the
 	// pixels, down to the setting's own least, 0.25, logged with what was

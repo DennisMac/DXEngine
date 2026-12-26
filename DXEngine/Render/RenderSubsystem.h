@@ -118,6 +118,11 @@ public:
 	int FrameCounter = 0;
 	int SceneFirstFrame = 0;   // the main view's FrameCounter: a frame's place in the scene counts from it
 
+	bool UseCustomCameraCoords = false;
+	Coords CustomCameraToWorld = {};
+	bool UseOpenXRFov = false;
+	float OpenXRFovLeft = 0.0f, OpenXRFovRight = 0.0f, OpenXRFovUp = 0.0f, OpenXRFovDown = 0.0f;
+
 	// The threads a scene's meshes are worked out on ahead of their draws
 	// (VisibleFrame::StartMeshes), made with the first scene: the CPUs the
 	// process may run on, as the software device takes them, six at most,

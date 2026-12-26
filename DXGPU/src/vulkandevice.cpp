@@ -6,6 +6,8 @@
 #include <set>
 #include <string>
 
+std::function<VkResult(VkInstance, VkPhysicalDevice, const VkDeviceCreateInfo*, VkDevice*)> VulkanDevice::CreateDeviceHook;
+
 VulkanDevice::VulkanDevice(std::shared_ptr<VulkanInstance> instance, std::shared_ptr<VulkanSurface> surface, const VulkanCompatibleDevice& selectedDevice) : Instance(instance), Surface(surface)
 {
 	PhysicalDevice = *selectedDevice.Device;
@@ -148,7 +150,9 @@ void VulkanDevice::CreateDevice()
 		next = &EnabledFeatures.GraphicsPipelineLibrary.pNext;
 	}
 
-	VkResult result = vkCreateDevice(PhysicalDevice.Device, &deviceCreateInfo, nullptr, &device);
+	VkResult result = CreateDeviceHook
+		? CreateDeviceHook(Instance->Instance, PhysicalDevice.Device, &deviceCreateInfo, &device)
+		: vkCreateDevice(PhysicalDevice.Device, &deviceCreateInfo, nullptr, &device);
 	CheckVulkanError(result, "Could not create vulkan device");
 
 	volkLoadDevice(device);

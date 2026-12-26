@@ -6,6 +6,8 @@
 #include <string>
 #include <cstring>
 
+std::function<VkResult(const VkInstanceCreateInfo*, VkInstance*)> VulkanInstance::CreateInstanceHook;
+
 VulkanInstance::VulkanInstance(std::vector<uint32_t> apiVersionsToTry, std::set<std::string> requiredExtensions, std::set<std::string> optionalExtensions, bool wantDebugLayer)
 	: ApiVersionsToTry(std::move(apiVersionsToTry)), RequiredExtensions(std::move(requiredExtensions)), OptionalExtensions(std::move(optionalExtensions)), WantDebugLayer(wantDebugLayer)
 {
@@ -176,7 +178,10 @@ void VulkanInstance::CreateInstance()
 		if (moltenVKLayerFound)
 			createInfo.pNext = &layerSettingsInfo;
 
-		result = vkCreateInstance(&createInfo, nullptr, &Instance);
+		if (CreateInstanceHook)
+			result = CreateInstanceHook(&createInfo, &Instance);
+		else
+			result = vkCreateInstance(&createInfo, nullptr, &Instance);
 		if (result >= VK_SUCCESS)
 		{
 			ApiVersion = apiVersion;

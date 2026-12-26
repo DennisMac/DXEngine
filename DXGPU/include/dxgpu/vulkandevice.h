@@ -58,6 +58,9 @@ public:
 	// draws nothing again, whatever caught the error it threw
 	bool Lost = false;
 
+	// Optional hook (e.g. OpenXR XR_KHR_vulkan_enable2) to create the VkDevice
+	static std::function<VkResult(VkInstance, VkPhysicalDevice, const VkDeviceCreateInfo*, VkDevice*)> CreateDeviceHook;
+
 	inline void CheckVulkanError(VkResult result, const char* text)
 	{
 		if (result >= VK_SUCCESS) return;

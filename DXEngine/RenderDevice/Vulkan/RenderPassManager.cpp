@@ -321,11 +321,12 @@ void RenderPassManager::CreateRenderPass()
 		.Create(renderer->Device.get());
 }
 
-void RenderPassManager::CreatePresentRenderPass()
+void RenderPassManager::CreatePresentRenderPass(VkFormat overrideFormat)
 {
+	VkFormat fmt = overrideFormat != VK_FORMAT_UNDEFINED ? overrideFormat : renderer->Commands->SwapChain->Format().format;
 	Present.RenderPass = RenderPassBuilder()
 		.AddAttachment(
-			renderer->Commands->SwapChain->Format().format,
+			fmt,
 			VK_SAMPLE_COUNT_1_BIT,
 			VK_ATTACHMENT_LOAD_OP_CLEAR,
 			VK_ATTACHMENT_STORE_OP_STORE,

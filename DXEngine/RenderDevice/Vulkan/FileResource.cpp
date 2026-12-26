@@ -313,11 +313,22 @@ std::string FileResource::readAllText(const std::string& filename)
 
 			void main()
 			{
-				vec3 color = gammaCorrect(colorCorrect(texture(texSampler, texCoord).rgb));
+				vec4 src = texture(texSampler, texCoord);
+				vec3 color = gammaCorrect(colorCorrect(src.rgb));
+				int vrFlags = int(Padding + 0.5f);
+				bool alphaMask = (vrFlags & 1) != 0;
+				bool srgbTarget = (vrFlags & 2) != 0;
+				float outAlpha = 1.0f;
+				if (alphaMask)
+				{
+					float peak = max(max(src.r, src.g), src.b);
+					outAlpha = (peak > 0.004f || src.a > 0.01f) ? 1.0f : 0.0f;
+				}
 			#if defined(HDR_MODE)
-				outColor = vec4(linearHdr(color), 1.0f);
+				outColor = vec4(linearHdr(color), outAlpha);
 			#else
-				outColor = vec4(dither(color), 1.0f);
+				vec3 outRgb = srgbTarget ? pow(max(color, vec3(0.0f)), vec3(2.2f)) : dither(color);
+				outColor = vec4(outRgb, outAlpha);
 			#endif
 			}
 		)";

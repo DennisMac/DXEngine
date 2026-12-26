@@ -207,11 +207,15 @@ void RenderDevice::LogLoweredRenderScale(const char* device)
 
 int RenderDevice::GetRenderWidth() const
 {
+	if (OverrideRenderWidth > 0)
+		return OverrideRenderWidth;
 	return std::max((int)std::lround(Viewport->GetNativePixelWidth() * GetRenderScale()), 1);
 }
 
 int RenderDevice::GetRenderHeight() const
 {
+	if (OverrideRenderHeight > 0)
+		return OverrideRenderHeight;
 	return std::max((int)std::lround(Viewport->GetNativePixelHeight() * GetRenderScale()), 1);
 }
 

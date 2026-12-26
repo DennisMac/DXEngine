@@ -9,6 +9,9 @@
 #include <dxgpu/vulkanswapchain.h>
 #include <dxgpu/vulkansurface.h>
 #include <dxwidgets/core/widget.h>
+#ifdef DXE_OPENXR
+#include "VR/OpenXRSystem.h"
+#endif
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -19,6 +22,23 @@ VulkanRenderDevice::VulkanRenderDevice(Widget* InViewport)
 
 	try
 	{
+#ifdef DXE_OPENXR
+		if (!OpenXRSystem::Get().InitLoaderAndInstance())
+			throw std::runtime_error("OpenXR initialization failed");
+
+		std::shared_ptr<VulkanInstance> instance = VulkanInstanceBuilder()
+			.DebugLayer(UseDebugLayer)
+			.Create();
+
+		auto deviceBuilder = VulkanDeviceBuilder();
+		deviceBuilder.OptionalDescriptorIndexing();
+		deviceBuilder.OptionalRayQuery();
+		deviceBuilder.OptionalExtension(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+		deviceBuilder.SelectDevice(VkDeviceIndex);
+		if (CPUDriver)
+			deviceBuilder.SelectCPUDevice();
+		Device = deviceBuilder.Create(instance);
+#else
 		std::shared_ptr<VulkanInstance> instance = VulkanInstanceBuilder()
 			.RequireExtensions(Viewport->GetVulkanInstanceExtensions())
 			.OptionalSwapchainColorspace()
@@ -41,6 +61,7 @@ VulkanRenderDevice::VulkanRenderDevice(Widget* InViewport)
 		if (CPUDriver)
 			deviceBuilder.SelectCPUDevice();
 		Device = deviceBuilder.Create(surface->Instance);
+#endif
 
 		// Descriptor indexing is missing on several mobile GPUs (PowerVR Rogue, for one).
 		// Without it the renderer falls back to a descriptor set per texture combination.
@@ -125,11 +146,20 @@ VulkanRenderDevice::VulkanRenderDevice(Widget* InViewport)
 		// does (Engine::CreateGameWindow), where they were made at the first
 		// frame: a fatal error, or a black window. A window of no size yet
 		// makes no swapchain: the first present makes it.
+#ifdef DXE_OPENXR
+		if (!OpenXRSystem::Get().InitSession(this))
+			throw std::runtime_error("OpenXR session initialization failed");
+		OverrideRenderWidth = OpenXRSystem::Get().GetEyeWidth();
+		OverrideRenderHeight = OpenXRSystem::Get().GetEyeHeight();
+		CreateSceneTargets();
+		SubmitAndWait(false, 0, 0);
+#else
 		CreateSceneTargets();
 		SubmitAndWait(false, 0, 0);
 		Commands->CreateSwapChain(Viewport->GetNativePixelWidth(), Viewport->GetNativePixelHeight(), false);
 		if (Commands->SwapChain->CreateResult() != VK_SUCCESS)
 			throw std::runtime_error("could not make its swapchain: " + VkResultToString(Commands->SwapChain->CreateResult()));
+#endif
 	}
 	catch (const std::exception& e)
 	{
@@ -144,6 +174,10 @@ VulkanRenderDevice::~VulkanRenderDevice()
 	// loss itself (bugs.md REN.91)
 	if (Device && vkDeviceWaitIdle(Device->device) == VK_ERROR_DEVICE_LOST && !Device->Lost)
 		LogMessage("VulkanDrv: the device was lost as it closed (vkDeviceWaitIdle: device lost)");
+
+#ifdef DXE_OPENXR
+	OpenXRSystem::Get().Shutdown();
+#endif
 
 	Framebuffers.reset();
 	RenderPasses.reset();
@@ -1029,16 +1063,38 @@ void VulkanRenderDevice::SetSceneNode(SceneNode* Frame)
 	RFY2 = 2.0f * RProjZ * Aspect / Frame->FY;
 
 	viewportdesc = {};
-	viewportdesc.x = (float)Frame->XB;
-	viewportdesc.y = (float)Frame->YB;
-	viewportdesc.width = (float)Frame->X;
-	viewportdesc.height = (float)Frame->Y;
+	if (OpenXRFovEnabled && Textures->Scene)
+	{
+		// Always fill the full OpenXR eye swapchain so cutscene letterboxing never squashes vertical FOV
+		viewportdesc.x = 0.0f;
+		viewportdesc.y = 0.0f;
+		viewportdesc.width = (float)Textures->Scene->Width;
+		viewportdesc.height = (float)Textures->Scene->Height;
+	}
+	else
+	{
+		viewportdesc.x = (float)Frame->XB;
+		viewportdesc.y = (float)Frame->YB;
+		viewportdesc.width = (float)Frame->X;
+		viewportdesc.height = (float)Frame->Y;
+	}
 	viewportdesc.minDepth = 0.1f;
 	viewportdesc.maxDepth = 1.0f;
 	commands->setViewport(0, 1, &viewportdesc);
 	SetSceneScissor(commands, Textures->Scene.get());
 
-	pushconstants.objectToProjection = PolygonShift(Frame) * mat4::frustum(-RProjZ, RProjZ, -Aspect * RProjZ, Aspect * RProjZ, 1.0f, 32768.0f, handedness::left, clipzrange::zero_positive_w);
+	if (OpenXRFovEnabled)
+	{
+		float tanL = std::tan(OpenXRFovLeft);
+		float tanR = std::tan(OpenXRFovRight);
+		float tanU = std::tan(OpenXRFovUp);
+		float tanD = std::tan(OpenXRFovDown);
+		pushconstants.objectToProjection = PolygonShift(Frame) * mat4::frustum(tanL, tanR, -tanU, -tanD, 1.0f, 32768.0f, handedness::left, clipzrange::zero_positive_w);
+	}
+	else
+	{
+		pushconstants.objectToProjection = PolygonShift(Frame) * mat4::frustum(-RProjZ, RProjZ, -Aspect * RProjZ, Aspect * RProjZ, 1.0f, 32768.0f, handedness::left, clipzrange::zero_positive_w);
+	}
 
 	// TBD; do this or do like UE1 does and do the transform on the CPU?
 	// maybe optionally do one or the other? transform on CPU can be super slow --Xaleros
@@ -1464,6 +1520,82 @@ void VulkanRenderDevice::DrawPresentTexture(int width, int height)
 		.AddImage(Commands->SwapChain->GetImage(Commands->PresentImageIndex), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0)
 		.Execute(cmdbuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 }
+
+#ifdef DXE_OPENXR
+void VulkanRenderDevice::PresentToOpenXR(VkImage dstImage, VkFramebuffer dstFB, int dstWidth, int dstHeight, bool alphaClear)
+{
+	DrawBatch(Commands->GetDrawCommands());
+	Commands->GetDrawCommands()->endRenderPass();
+
+	BlitSceneToPostprocess();
+
+	PresentPushConstants pushconstants = GetPresentPushConstants();
+	int vrFlags = (alphaClear ? 1 : 0) | (OpenXRSystem::Get().GetSwapchainFormat() == VK_FORMAT_R8G8B8A8_SRGB ? 2 : 0);
+	pushconstants.Padding = (float)vrFlags;
+	int presentShader = 0;
+	if (GammaMode == 1) presentShader |= 2;
+	if (pushconstants.Contrast != 1.0f || pushconstants.Saturation != 1.0f) presentShader |= 4;
+
+	auto cmdbuffer = Commands->GetDrawCommands();
+
+	VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image = dstImage;
+	barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	barrier.subresourceRange.baseMipLevel = 0;
+	barrier.subresourceRange.levelCount = 1;
+	barrier.subresourceRange.baseArrayLayer = 0;
+	barrier.subresourceRange.layerCount = 1;
+	barrier.srcAccessMask = 0;
+	barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	vkCmdPipelineBarrier(cmdbuffer->buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+	VkClearValue clearVal = {};
+	clearVal.color.float32[0] = 0.0f;
+	clearVal.color.float32[1] = 0.0f;
+	clearVal.color.float32[2] = 0.0f;
+	clearVal.color.float32[3] = alphaClear ? 0.0f : 1.0f;
+
+	VkRenderPassBeginInfo rpBegin = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+	rpBegin.renderPass = RenderPasses->Present.RenderPass->renderPass;
+	rpBegin.framebuffer = dstFB;
+	rpBegin.renderArea.offset = { 0, 0 };
+	rpBegin.renderArea.extent = { (uint32_t)dstWidth, (uint32_t)dstHeight };
+	rpBegin.clearValueCount = 1;
+	rpBegin.pClearValues = &clearVal;
+	vkCmdBeginRenderPass(cmdbuffer->buffer, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
+
+	VkViewport viewport = {};
+	viewport.x = 0.0f;
+	viewport.y = 0.0f;
+	viewport.width = (float)dstWidth;
+	viewport.height = (float)dstHeight;
+	viewport.minDepth = 0.0f;
+	viewport.maxDepth = 1.0f;
+
+	VkRect2D scissor = {};
+	scissor.offset = { 0, 0 };
+	scissor.extent = { (uint32_t)dstWidth, (uint32_t)dstHeight };
+
+	cmdbuffer->setViewport(0, 1, &viewport);
+	cmdbuffer->setScissor(0, 1, &scissor);
+	cmdbuffer->bindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, RenderPasses->Present.Pipeline[presentShader].get());
+	cmdbuffer->bindDescriptorSet(VK_PIPELINE_BIND_POINT_GRAPHICS, RenderPasses->Present.PipelineLayout.get(), 0, DescriptorSets->GetPresentSet());
+	cmdbuffer->pushConstants(RenderPasses->Present.PipelineLayout.get(), VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PresentPushConstants), &pushconstants);
+	cmdbuffer->draw(6, 1, 0, 0);
+	cmdbuffer->endRenderPass();
+
+	SubmitAndWait(false, 0, 0);
+
+	Batch.Pipeline = nullptr;
+	Batch.DepthBias = 0;
+	Batch.DescriptorSet = nullptr;
+	IsLocked = false;
+}
+#endif
 
 // The GPU's largest image side, framebuffer and viewport: a larger window is
 // drawn smaller and scaled up at the present (RenderDevice::GetRenderScale),

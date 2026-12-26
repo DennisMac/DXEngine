@@ -79,6 +79,21 @@ public:
 	void DrawPresentTexture(int width, int height);
 	PresentPushConstants GetPresentPushConstants();
 
+	void SetOpenXRFov(bool enable, float left, float right, float up, float down) override
+	{
+		OpenXRFovEnabled = enable;
+		OpenXRFovLeft = left;
+		OpenXRFovRight = right;
+		OpenXRFovUp = up;
+		OpenXRFovDown = down;
+	}
+	bool OpenXRFovEnabled = false;
+	float OpenXRFovLeft = 0.0f, OpenXRFovRight = 0.0f, OpenXRFovUp = 0.0f, OpenXRFovDown = 0.0f;
+
+#ifdef DXE_OPENXR
+	void PresentToOpenXR(VkImage dstImage, VkFramebuffer dstFB, int dstWidth, int dstHeight, bool alphaClear);
+#endif
+
 	struct
 	{
 		int ComplexSurfaces = 0;

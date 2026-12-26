@@ -1,5 +1,8 @@
 
-#ifdef __ANDROID__
+#ifdef DXE_OPENXR
+#include "VR/OpenXRSystem.h"
+#include "RenderDevice/Vulkan/VulkanRenderDevice.h"
+#elif defined(__ANDROID__)
 #include "Android/TouchPad.h"
 #endif
 #include "Precomp.h"
@@ -87,6 +90,133 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 	// The device's draws timed while STAT HARDWARE is shown (RenderDevice::
 	// TimeDraws)
 	Device->TimeDraws = StatPanels[StatHardware];
+
+#ifdef DXE_OPENXR
+	auto& xr = OpenXRSystem::Get();
+	if (xr.IsActive())
+	{
+		if (!xr.BeginFrame(engine))
+			return;
+
+		VulkanRenderDevice* vkDev = dynamic_cast<VulkanRenderDevice*>(Device);
+		bool renderedEyes = false;
+		bool renderedHud = false;
+		bool worldVisible = false;
+
+		if (xr.ShouldRender() && vkDev)
+		{
+			TextureFrameCounter++;
+			UPlayerPawn* vrViewer = engine->viewport ? engine->viewport->Actor() : nullptr;
+			worldVisible = (engine->console->bNoDrawWorld() == false) &&
+				vrViewer && vrViewer->XLevel() == engine->Level &&
+				(!engine->dxRootWindow || engine->dxRootWindow->bRender());
+
+			// Run PreRender once BEFORE saving base camera pose so scripts/cutscenes
+			// update CameraLocation & CameraRotation cleanly before both eyes render
+			Device->OverrideRenderWidth = xr.GetEyeWidth();
+			Device->OverrideRenderHeight = xr.GetEyeHeight();
+			ResetCanvas();
+			PreRender();
+
+			// Save the engine's base camera pose before applying per-eye 6DoF VR offsets
+			vec3 baseCamLoc = engine->CameraLocation;
+			Rotator baseCamRot = engine->CameraRotation;
+
+			if (worldVisible)
+			{
+				for (int eye = 0; eye < 2; eye++)
+				{
+					VkImage eyeImg = VK_NULL_HANDLE;
+					VkFramebuffer eyeFB = VK_NULL_HANDLE;
+					int eyeW = 0, eyeH = 0;
+					if (!xr.AcquireEye(eye, eyeImg, eyeFB, eyeW, eyeH))
+						continue;
+
+					const XrView& view = xr.GetEyeView(eye);
+					vec3 worldOffset(0.0f);
+					Coords camToWorld;
+					Rotator hmdRot;
+					int baseYaw = xr.IsGameplayActive() ? xr.GetBodyYawUE() : baseCamRot.Yaw;
+					OpenXRSystem::PoseToUE1Coords(view.pose, baseYaw, worldOffset, camToWorld, hmdRot);
+
+					engine->CameraLocation = baseCamLoc + worldOffset;
+					engine->CameraRotation = hmdRot;
+					UseCustomCameraCoords = true;
+					CustomCameraToWorld = camToWorld;
+					UseOpenXRFov = true;
+					OpenXRFovLeft = view.fov.angleLeft;
+					OpenXRFovRight = view.fov.angleRight;
+					OpenXRFovUp = view.fov.angleUp;
+					OpenXRFovDown = view.fov.angleDown;
+
+					Device->OverrideRenderWidth = eyeW;
+					Device->OverrideRenderHeight = eyeH;
+					Device->SetOpenXRFov(true, view.fov.angleLeft, view.fov.angleRight, view.fov.angleUp, view.fov.angleDown);
+
+					Device->Lock(vec4(flashScale, 0.0f), vec4(flashFog, 0.0f), vec4(0.0f, 0.0f, 0.0f, 1.0f));
+					FrameInProgress = true;
+					ResetCanvas();
+
+					DrawScene();
+					// 3D laser sight from the right Touch controller when aiming in VR gameplay
+					if (xr.IsGameplayActive() && xr.HasRightAimPose())
+					{
+						vec3 handOffset(0.0f);
+						Coords handCoords;
+						Rotator handRot;
+						OpenXRSystem::PoseToUE1Coords(xr.GetRightAimPose(), baseYaw, handOffset, handCoords, handRot);
+						vec3 handStart = baseCamLoc + handOffset;
+						vec3 handEnd = handStart + handCoords.XAxis * 600.0f;
+						Device->SetSceneNode(&MainView);
+						Device->Draw3DLine(&MainView, vec4(0.15f, 0.95f, 0.85f, 1.0f), 0, handStart, handEnd);
+					}
+					RenderOverlays();
+					Device->TakeBloom();
+					PostRenderFlash();
+					Device->EndFlash();
+
+					vkDev->PresentToOpenXR(eyeImg, eyeFB, eyeW, eyeH, false);
+					FrameInProgress = false;
+					xr.ReleaseEye(eye);
+					renderedEyes = true;
+				}
+			}
+
+			// Restore base camera pose
+			UseCustomCameraCoords = false;
+			UseOpenXRFov = false;
+			engine->CameraLocation = baseCamLoc;
+			engine->CameraRotation = baseCamRot;
+
+			// 2D HUD / Menu / Conversation quad layer
+			VkImage hudImg = VK_NULL_HANDLE;
+			VkFramebuffer hudFB = VK_NULL_HANDLE;
+			int hudW = 0, hudH = 0;
+			if (xr.AcquireHud(hudImg, hudFB, hudW, hudH))
+			{
+				Device->OverrideRenderWidth = hudW;
+				Device->OverrideRenderHeight = hudH;
+				Device->SetOpenXRFov(false, 0, 0, 0, 0);
+
+				Device->Lock(vec4(0.5f, 0.5f, 0.5f, 0.0f), vec4(0.0f), vec4(0.0f, 0.0f, 0.0f, worldVisible ? 0.0f : 1.0f));
+				FrameInProgress = true;
+				ResetCanvas();
+				PostRender();
+				vkDev->PresentToOpenXR(hudImg, hudFB, hudW, hudH, worldVisible);
+				FrameInProgress = false;
+				xr.ReleaseHud();
+				renderedHud = true;
+			}
+
+			FrameDrawn = true;
+		}
+
+		bool menuWorldLocked = engine->dxRootWindow && engine->dxRootWindow->IsKeyboardGrabbed();
+		xr.EndFrame(renderedEyes, renderedHud, !worldVisible, menuWorldLocked);
+		return;
+	}
+#endif
+
 	{
 		StatClock clock(BlitStatTime);
 		Device->Lock(vec4(flashScale, 0.0f), vec4(flashFog, 0.0f), vec4(0.0f));
@@ -121,7 +251,7 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 	}
 
 	PostRender();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) && !defined(DXE_OPENXR)
 	// The on-screen pad over everything, where no pad is connected
 	TouchPad::Get().Draw((float)Canvas.Frame.X, (float)Canvas.Frame.Y);
 #endif

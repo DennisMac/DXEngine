@@ -24,7 +24,7 @@ public:
 	void CreateScenePipelines(const ShaderManager::SceneShaders& shaders, PipelineState* pipelines, PipelineState* linePipelines);
 	void CreateScenePipeline(int i, const std::vector<uint32_t>& vertShader, const std::vector<uint32_t>& fragShader, const std::vector<uint32_t>& fragShaderAlphaTest, PipelineState& pipeline);
 
-	void CreatePresentRenderPass();
+	void CreatePresentRenderPass(VkFormat overrideFormat = VK_FORMAT_UNDEFINED);
 	void CreatePresentPipeline();
 	void CreateScreenshotPipeline();
 

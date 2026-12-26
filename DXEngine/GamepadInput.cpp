@@ -104,7 +104,7 @@ void GamepadInput::Configure()
 	// With our own handling on, the backend's button-to-key emulation would
 	// deliver every button twice.
 	DisplayBackend::Get()->SetGamepadKeyEmulation(!enabled);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) && !defined(DXE_OPENXR)
 	// A touch screen's on-screen pad, where the pad is read (Android/TouchPad.h)
 	if (enabled)
 		TouchPad::Get().Install();
