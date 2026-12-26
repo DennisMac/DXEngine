@@ -5,6 +5,8 @@
 #include "Engine.h"
 #include "Packages/Engine/UViewport.h"
 #include "Packages/Engine/Actors/Pawn/UPlayerPawn.h"
+#include "Packages/Engine/Resources/Level/ULevel.h"
+#include "Collision/TopLevel/CollisionHit.h"
 #include "Packages/Extension/Windows/TabGroup/URootWindow.h"
 #include "RenderDevice/Vulkan/VulkanRenderDevice.h"
 #include "Utils/Logger.h"
@@ -219,9 +221,9 @@ bool OpenXRSystem::InitSession(VulkanRenderDevice* renderer)
 	renderer->RenderPasses->CreatePresentPipeline();
 	VkRenderPass presentRP = renderer->RenderPasses->Present.RenderPass->renderPass;
 
-	// Scale Quest 3 recommended eye size to 75% (~1548x1656) for locked 72/90 fps
-	int eyeW = std::max(640, (int)(ViewConfigs[0].recommendedImageRectWidth * 0.75f) & ~7);
-	int eyeH = std::max(640, (int)(ViewConfigs[0].recommendedImageRectHeight * 0.75f) & ~7);
+	// Quest 3 Adreno 740 handles 90% of recommended eye size (~1856x1984) cleanly
+	int eyeW = std::max(640, (int)(ViewConfigs[0].recommendedImageRectWidth * 0.90f) & ~7);
+	int eyeH = std::max(640, (int)(ViewConfigs[0].recommendedImageRectHeight * 0.90f) & ~7);
 	LogMessage("OpenXR: eye swapchains " + std::to_string(eyeW) + "x" + std::to_string(eyeH) +
 		" (recommended " + std::to_string(ViewConfigs[0].recommendedImageRectWidth) + "x" +
 		std::to_string(ViewConfigs[0].recommendedImageRectHeight) + "), format=" + std::to_string((int)SwapchainFormat));
@@ -232,8 +234,11 @@ bool OpenXRSystem::InitSession(VulkanRenderDevice* renderer)
 			return false;
 	}
 
-	// Match eyeW x eyeH so SceneTextures is never recreated mid-frame
-	if (!CreateSwapchain(renderer, HudSwapchain, eyeW, eyeH, SwapchainFormat, presentRP))
+	// Crisp 4:3 1280x960 HUD swapchain (exact 2x virtual scale for Deus Ex's native
+	// 640x480 UI layout: 2x larger fonts, dialogs, and HUD elements in VR!)
+	int hudW = std::min(1280, eyeW);
+	int hudH = std::min(960, eyeH);
+	if (!CreateSwapchain(renderer, HudSwapchain, hudW, hudH, SwapchainFormat, presentRP))
 		return false;
 
 	CreateActions();
@@ -352,7 +357,9 @@ bool OpenXRSystem::CreateActions()
 		!makeAction("left_thumb_click", XR_ACTION_TYPE_BOOLEAN_INPUT, LeftThumbClickAction) ||
 		!makeAction("right_thumb_click", XR_ACTION_TYPE_BOOLEAN_INPUT, RightThumbClickAction) ||
 		!makeAction("menu_btn", XR_ACTION_TYPE_BOOLEAN_INPUT, MenuButtonAction) ||
-		!makeAction("right_aim_pose", XR_ACTION_TYPE_POSE_INPUT, RightAimPoseAction))
+		!makeAction("right_aim_pose", XR_ACTION_TYPE_POSE_INPUT, RightAimPoseAction) ||
+		!makeAction("left_haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT, LeftHapticAction) ||
+		!makeAction("right_haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT, RightHapticAction))
 	{
 		LogMessage("OpenXR WARNING: failed to create one or more actions");
 		return false;
@@ -379,6 +386,8 @@ bool OpenXRSystem::CreateActions()
 		{ RightThumbClickAction,path("/user/hand/right/input/thumbstick/click") },
 		{ MenuButtonAction,     path("/user/hand/left/input/menu/click") },
 		{ RightAimPoseAction,   path("/user/hand/right/input/aim/pose") },
+		{ LeftHapticAction,     path("/user/hand/left/output/haptic") },
+		{ RightHapticAction,    path("/user/hand/right/output/haptic") },
 	};
 
 	XrInteractionProfileSuggestedBinding suggested = { XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING };
@@ -577,9 +586,10 @@ void OpenXRSystem::PollActions(Engine* engine)
 		{
 			InGameplay = false;
 
-			// 6DoF Right-Hand Laser Pointer onto the world-locked Menu Quad
+			// 6DoF Right-Hand Laser Pointer onto either the world-locked Menu Quad
+			// or the perpendicular ViewSpace Conversation/Dialog Quad
 			bool laserHit = false;
-			if (RightAimValid && MenuPoseCaptured && engine->dxRootWindow)
+			if (RightAimValid && engine->dxRootWindow)
 			{
 				const auto& aq = RightAimPose.orientation;
 				vec3 rayDir(
@@ -587,21 +597,57 @@ void OpenXRSystem::PollActions(Engine* engine)
 					-2.0f * (aq.y * aq.z - aq.w * aq.x),
 					-(1.0f - 2.0f * (aq.x * aq.x + aq.y * aq.y)));
 				vec3 rayOrig(RightAimPose.position.x, RightAimPose.position.y, RightAimPose.position.z);
-				vec3 quadCenter(MenuQuadPose.position.x, MenuQuadPose.position.y, MenuQuadPose.position.z);
-				float cy = std::cos(MenuQuadYaw), sy = std::sin(MenuQuadYaw);
-				vec3 qRight(cy, 0.0f, -sy);
-				vec3 qUp(0.0f, 1.0f, 0.0f);
-				vec3 qNormal(sy, 0.0f, cy);
+
+				vec3 quadCenter, qRight, qUp, qNormal;
+				float quadW, quadH;
+				if (MenuPoseCaptured)
+				{
+					quadCenter = vec3(MenuQuadPose.position.x, MenuQuadPose.position.y, MenuQuadPose.position.z);
+					float cy = std::cos(MenuQuadYaw), sy = std::sin(MenuQuadYaw);
+					qRight = vec3(cy, 0.0f, -sy);
+					qUp = vec3(0.0f, 1.0f, 0.0f);
+					qNormal = vec3(sy, 0.0f, cy);
+					quadW = MenuQuadW;
+					quadH = MenuQuadH;
+				}
+				else
+				{
+					// Intersect against the perpendicular ViewSpace conversation/HUD quad at -8.0m
+					const auto& hq = Views[0].pose.orientation;
+					vec3 headPos(
+						0.5f * (Views[0].pose.position.x + Views[1].pose.position.x),
+						0.5f * (Views[0].pose.position.y + Views[1].pose.position.y),
+						0.5f * (Views[0].pose.position.z + Views[1].pose.position.z));
+					vec3 hRight(
+						1.0f - 2.0f * (hq.y * hq.y + hq.z * hq.z),
+						2.0f * (hq.x * hq.y + hq.w * hq.z),
+						2.0f * (hq.x * hq.z - hq.w * hq.y));
+					vec3 hUp(
+						2.0f * (hq.x * hq.y - hq.w * hq.z),
+						1.0f - 2.0f * (hq.x * hq.x + hq.z * hq.z),
+						2.0f * (hq.y * hq.z + hq.w * hq.x));
+					vec3 hFwd(
+						-2.0f * (hq.x * hq.z + hq.w * hq.y),
+						-2.0f * (hq.y * hq.z - hq.w * hq.x),
+						-(1.0f - 2.0f * (hq.x * hq.x + hq.y * hq.y)));
+					quadCenter = headPos + hFwd * 8.0f - hUp * 0.15f;
+					qRight = hRight;
+					qUp = hUp;
+					qNormal = hFwd * -1.0f;
+					float aspect = (float)HudSwapchain.Height / (float)std::max(HudSwapchain.Width, 1);
+					quadW = 5.90f;
+					quadH = quadW * aspect;
+				}
 
 				float denom = dot(rayDir, qNormal);
 				if (denom < -1e-4f)
 				{
 					float t = dot(quadCenter - rayOrig, qNormal) / denom;
-					if (t > 0.05f && t < 10.0f)
+					if (t > 0.05f && t < 20.0f)
 					{
 						vec3 rel = (rayOrig + rayDir * t) - quadCenter;
-						float u = dot(rel, qRight) / std::max(MenuQuadW, 0.1f) + 0.5f;
-						float v = 0.5f - dot(rel, qUp) / std::max(MenuQuadH, 0.1f);
+						float u = dot(rel, qRight) / std::max(quadW, 0.1f) + 0.5f;
+						float v = 0.5f - dot(rel, qUp) / std::max(quadH, 0.1f);
 						if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f)
 						{
 							engine->dxRootWindow->SetRootCursorPos(
@@ -637,7 +683,10 @@ void OpenXRSystem::PollActions(Engine* engine)
 			}
 
 			// A or Right Trigger -> Left Click; X or Left Trigger -> Right Click
-			sendMouse(IK_LeftMouse, btnA || rTrigDown, PrevADown);
+			bool uiClick = btnA || rTrigDown;
+			if (uiClick && !PrevADown)
+				PulseHaptics(true, 0.25f, 20000000LL);
+			sendMouse(IK_LeftMouse, uiClick, PrevADown);
 			sendMouse(IK_RightMouse, btnX || lTrigDown, PrevXDown);
 			// B or Y -> Escape (back out of menus)
 			sendKey(IK_Escape, btnB || btnY, PrevBDown);
@@ -723,24 +772,58 @@ void OpenXRSystem::PollActions(Engine* engine)
 			float fz_xr = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
 			float hmdYawRad = std::atan2(fx_xr, -fz_xr);
 
-			// 6DoF Right-Hand Aiming: decouple weapon/frob aim from head gaze!
+			// 6DoF Right-Hand Aiming with exact 3D raycast convergence:
+			// Trace from the tracked right hand so Frob/pickups and weapon shots from
+			// the player's eye converge onto the exact 3D point the laser beam touches!
 			float aimYawRad = 0.0f;
+			LastLaserValid = false;
+			LastLaserOnActor = false;
 			if (player && InGameplay)
 			{
 				if (RightAimValid)
 				{
-					const auto& aq = RightAimPose.orientation;
-					float afx_xr = -2.0f * (aq.x * aq.z + aq.w * aq.y);
-					float afy_xr = -2.0f * (aq.y * aq.z - aq.w * aq.x);
-					float afz_xr = -(1.0f - 2.0f * (aq.x * aq.x + aq.y * aq.y));
-					// Map OpenXR -> UE1: X = -Z_xr, Y = X_xr, Z = Y_xr
-					vec3 aimLocal(-afz_xr, afx_xr, afy_xr);
-					aimYawRad = std::atan2(aimLocal.y, aimLocal.x);
-					float horiz = std::sqrt(aimLocal.x * aimLocal.x + aimLocal.y * aimLocal.y);
-					float aimPitchRad = std::atan2(aimLocal.z, std::max(horiz, 1e-6f));
+					vec3 handOffset(0.0f);
+					Coords handCoords;
+					Rotator handRot;
+					PoseToUE1Coords(RightAimPose, VrBodyYawUE, handOffset, handCoords, handRot);
+					vec3 eyePos = player->Location() + vec3(0.0f, 0.0f, player->EyeHeight());
+					vec3 handStart = eyePos + handOffset;
+					vec3 handDir = handCoords.XAxis;
+					vec3 targetPoint = handStart + handDir * 2048.0f;
+
+					if (engine->Level)
+					{
+						TraceFlags flags;
+						flags.world = true;
+						flags.movers = true;
+						flags.pawns = true;
+						flags.others = true;
+						CollisionHit hit = engine->Level->Collision.TraceFirstHit(handStart, targetPoint, player, vec3(0.0f), flags);
+						if (hit.Fraction < 1.0f)
+						{
+							targetPoint = handStart + (targetPoint - handStart) * hit.Fraction;
+							LastLaserOnActor = (hit.Actor != nullptr);
+						}
+					}
+					LastLaserEnd = targetPoint;
+					LastLaserValid = true;
+
+					// Converge player's ViewRotation from eyePos onto targetPoint
+					vec3 toTarget = targetPoint - eyePos;
+					float dist = length(toTarget);
+					vec3 aimWorld = (dist > 8.0f) ? (toTarget / dist) : handDir;
+
+					// Convert world aim direction back into local yaw offset for movement math
+					float worldYawRad = std::atan2(aimWorld.y, aimWorld.x);
+					float horiz = std::sqrt(aimWorld.x * aimWorld.x + aimWorld.y * aimWorld.y);
+					float aimPitchRad = std::atan2(aimWorld.z, std::max(horiz, 1e-6f));
 					const float radToUE = 32768.0f / 3.14159265359f;
-					player->ViewRotation().Yaw = VrBodyYawUE + (int)std::lround(aimYawRad * radToUE);
+					int targetYawUE = (int)std::lround(worldYawRad * radToUE);
+					player->ViewRotation().Yaw = targetYawUE;
 					player->ViewRotation().Pitch = clamp((int)std::lround(aimPitchRad * radToUE), -15000, 15000);
+
+					float bodyYawRad = VrBodyYawUE * (3.14159265359f / 32768.0f);
+					aimYawRad = worldYawRad - bodyYawRad;
 				}
 				else
 				{
@@ -777,7 +860,27 @@ void OpenXRSystem::PollActions(Engine* engine)
 			sendKey(IK_G, btnY, PrevYDown);
 			// Left Stick Click (L3) -> C (Crouch)
 			sendKey(IK_C, lClick, PrevLClickDown);
+			// Damage haptics on both hands whenever player health drops
+			if (player && InGameplay)
+			{
+				int hp = player->Health();
+				if (PrevPlayerHealth > 0 && hp < PrevPlayerHealth)
+				{
+					PulseHaptics(false, 0.90f, 150000000LL);
+					PulseHaptics(true,  0.90f, 150000000LL);
+				}
+				PrevPlayerHealth = hp;
+			}
+			else
+			{
+				PrevPlayerHealth = -1;
+			}
+
 			// Right Trigger -> Fire (Left Mouse), Left Trigger -> Use/Interact (Right Mouse)
+			if (rTrigDown && !PrevRightTriggerDown)
+				PulseHaptics(true, 0.75f, 65000000LL);
+			if (lTrigDown && !PrevLeftTriggerDown)
+				PulseHaptics(false, 0.35f, 30000000LL);
 			sendMouse(IK_LeftMouse, rTrigDown, PrevRightTriggerDown);
 			sendMouse(IK_RightMouse, lTrigDown, PrevLeftTriggerDown);
 			// Right Grip -> R (Reload), Left Grip -> F12 (Augmentation Light / Flashlight)
@@ -807,6 +910,25 @@ bool OpenXRSystem::BeginFrame(Engine* engine)
 	FrameBegun = true;
 
 	PollActions(engine);
+
+	// Periodic FPS telemetry (every 5s) for Quest 3 performance profiling
+	FpsFrameCount++;
+	if (FpsWindowStartNs == 0)
+	{
+		FpsWindowStartNs = FrameState.predictedDisplayTime;
+		FpsFrameCount = 0;
+	}
+	else if (FrameState.predictedDisplayTime - FpsWindowStartNs >= 5000000000LL)
+	{
+		double secs = (double)(FrameState.predictedDisplayTime - FpsWindowStartNs) * 1e-9;
+		double fps = secs > 0.0 ? (double)FpsFrameCount / secs : 0.0;
+		double ms = fps > 0.0 ? 1000.0 / fps : 0.0;
+		char buf[128];
+		std::snprintf(buf, sizeof(buf), "OpenXR perf: %.1f fps (%.1f ms) @ %dx%d", fps, ms, GetEyeWidth(), GetEyeHeight());
+		LogMessage(buf);
+		FpsWindowStartNs = FrameState.predictedDisplayTime;
+		FpsFrameCount = 0;
+	}
 
 	if (FrameState.shouldRender == XR_TRUE)
 	{
@@ -918,17 +1040,17 @@ void OpenXRSystem::EndFrame(bool renderedEyes, bool renderedHud, bool hudOpaque,
 		hudLayer.subImage.swapchain = HudSwapchain.Handle;
 		hudLayer.subImage.imageRect.offset = { 0, 0 };
 		hudLayer.subImage.imageRect.extent = { HudSwapchain.Width, HudSwapchain.Height };
-		float hudW = 1.45f;
-		float hudH = hudW * ((float)HudSwapchain.Height / (float)std::max(HudSwapchain.Width, 1));
-		MenuQuadW = hudW;
-		MenuQuadH = hudH;
-		hudLayer.size = { hudW, hudH };
+		float aspect = (float)HudSwapchain.Height / (float)std::max(HudSwapchain.Width, 1);
 
 		if (menuWorldLocked)
 		{
+			// Crisp 4:3 reading panel at 8.0m (near-infinity vergence: <0.45 deg disparity, zero double vision)
+			MenuQuadW = 7.80f;
+			MenuQuadH = MenuQuadW * aspect;
+			hudLayer.size = { MenuQuadW, MenuQuadH };
 			if (!MenuPoseCaptured)
 			{
-				// Anchor menu 1.45m in front of the user's current yaw in LocalSpace
+				// Anchor menu 8.0m in front of the user's current yaw in LocalSpace
 				const auto& q = Views[0].pose.orientation;
 				float fx = -2.0f * (q.x * q.z + q.w * q.y);
 				float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
@@ -938,9 +1060,9 @@ void OpenXRSystem::EndFrame(bool renderedEyes, bool renderedHud, bool hudOpaque,
 				MenuQuadYaw = yaw;
 				MenuQuadPose.orientation = { 0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f) };
 				MenuQuadPose.position = {
-					0.5f * (Views[0].pose.position.x + Views[1].pose.position.x) + fx * 1.45f,
-					0.5f * (Views[0].pose.position.y + Views[1].pose.position.y) - 0.03f,
-					0.5f * (Views[0].pose.position.z + Views[1].pose.position.z) + fz * 1.45f
+					0.5f * (Views[0].pose.position.x + Views[1].pose.position.x) + fx * 8.0f,
+					0.5f * (Views[0].pose.position.y + Views[1].pose.position.y) - 0.15f,
+					0.5f * (Views[0].pose.position.z + Views[1].pose.position.z) + fz * 8.0f
 				};
 				MenuPoseCaptured = true;
 			}
@@ -950,9 +1072,12 @@ void OpenXRSystem::EndFrame(bool renderedEyes, bool renderedHud, bool hudOpaque,
 		else
 		{
 			MenuPoseCaptured = false;
+			// Compact 4:3 gameplay & conversation HUD at 8.0m (effortless single-image fusion)
+			float hudW = 5.90f;
+			hudLayer.size = { hudW, hudW * aspect };
 			hudLayer.space = ViewSpace;
 			hudLayer.pose.orientation = { 0.0f, 0.0f, 0.0f, 1.0f };
-			hudLayer.pose.position = { 0.0f, -0.02f, -1.35f };
+			hudLayer.pose.position = { 0.0f, -0.15f, -8.0f };
 		}
 		layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&hudLayer;
 	}
@@ -1025,6 +1150,22 @@ void OpenXRSystem::PoseToUE1Coords(const XrPosef& pose, int baseYawUE, vec3& out
 	outRot.Yaw = (int)std::lround(yawRad * radToUE);
 	outRot.Pitch = (int)std::lround(pitchRad * radToUE);
 	outRot.Roll = 0;
+}
+
+void OpenXRSystem::PulseHaptics(bool rightHand, float amplitude, int64_t durationNs, float frequencyHz)
+{
+	if (!ActionsReady || Session == XR_NULL_HANDLE || SessionState != XR_SESSION_STATE_FOCUSED)
+		return;
+	XrAction act = rightHand ? RightHapticAction : LeftHapticAction;
+	if (act == XR_NULL_HANDLE)
+		return;
+	XrHapticVibration vib = { XR_TYPE_HAPTIC_VIBRATION };
+	vib.amplitude = clamp(amplitude, 0.0f, 1.0f);
+	vib.duration = durationNs;
+	vib.frequency = frequencyHz;
+	XrHapticActionInfo info = { XR_TYPE_HAPTIC_ACTION_INFO };
+	info.action = act;
+	xrApplyHapticFeedback(Session, &info, (const XrHapticBaseHeader*)&vib);
 }
 
 void OpenXRSystem::Shutdown()

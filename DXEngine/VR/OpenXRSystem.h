@@ -85,6 +85,10 @@ public:
 	const XrPosef& GetRightAimPose() const { return RightAimPose; }
 	bool IsGameplayActive() const { return InGameplay && BodyYawInitialized; }
 	int GetBodyYawUE() const { return VrBodyYawUE; }
+	bool HasLaserHit() const { return LastLaserValid; }
+	vec3 GetLaserEnd() const { return LastLaserEnd; }
+	bool IsLaserOnActor() const { return LastLaserOnActor; }
+	void PulseHaptics(bool rightHand, float amplitude, int64_t durationNs, float frequencyHz = XR_FREQUENCY_UNSPECIFIED);
 
 	// Converts an OpenXR pose (right-handed Y-up, -Z forward, meters) into
 	// exact UE1 world-space offset and camera-to-world Coords (zero Euler/gimbal error),
@@ -129,8 +133,12 @@ private:
 	bool MenuPoseCaptured = false;
 	XrPosef MenuQuadPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -1.4f } };
 	float MenuQuadYaw = 0.0f;
-	float MenuQuadW = 1.45f;
-	float MenuQuadH = 1.45f;
+	float MenuQuadW = 1.50f;
+	float MenuQuadH = 1.50f;
+
+	// Rolling FPS telemetry logged every 5s
+	uint64_t FpsFrameCount = 0;
+	int64_t FpsWindowStartNs = 0;
 
 	XrInstance Instance = XR_NULL_HANDLE;
 	XrSystemId SystemId = XR_NULL_SYSTEM_ID;
@@ -173,7 +181,10 @@ private:
 	XrAction RightThumbClickAction = XR_NULL_HANDLE;
 	XrAction MenuButtonAction = XR_NULL_HANDLE;
 	XrAction RightAimPoseAction = XR_NULL_HANDLE;
+	XrAction LeftHapticAction = XR_NULL_HANDLE;
+	XrAction RightHapticAction = XR_NULL_HANDLE;
 	XrSpace RightAimSpace = XR_NULL_HANDLE;
+	int PrevPlayerHealth = -1;
 	XrPosef RightAimPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
 	bool RightAimValid = false;
 	bool ActionsReady = false;
@@ -182,6 +193,9 @@ private:
 	bool InGameplay = false;
 	bool BodyYawInitialized = false;
 	int VrBodyYawUE = 0;
+	bool LastLaserValid = false;
+	bool LastLaserOnActor = false;
+	vec3 LastLaserEnd = vec3(0.0f);
 };
 
 #endif // DXE_OPENXR

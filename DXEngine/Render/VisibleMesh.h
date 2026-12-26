@@ -114,6 +114,8 @@ public:
 	// the original's URender::DrawActor gives its sprite no leaf lights
 	// (Render.dll 0x10b262c0; LightSystem::SetupForActorDX)
 	bool OnItsOwn = false;
+	bool UseCustomRotation = false;
+	Coords CustomRotation = {};
 
 	// The actor's vertices worked out ahead (MeshPrep), which its draw takes
 	const MeshPrep* Prepared = nullptr;

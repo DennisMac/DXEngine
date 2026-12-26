@@ -149,6 +149,9 @@ VulkanRenderDevice::VulkanRenderDevice(Widget* InViewport)
 #ifdef DXE_OPENXR
 		if (!OpenXRSystem::Get().InitSession(this))
 			throw std::runtime_error("OpenXR session initialization failed");
+		// Default to 2x MSAA in VR for crisp, shimmer-free edges on Quest 3
+		if (AntialiasMode == 0)
+			AntialiasMode = 1;
 		OverrideRenderWidth = OpenXRSystem::Get().GetEyeWidth();
 		OverrideRenderHeight = OpenXRSystem::Get().GetEyeHeight();
 		CreateSceneTargets();
@@ -1450,6 +1453,7 @@ PresentPushConstants VulkanRenderDevice::GetPresentPushConstants()
 
 	pushconstants.Contrast = Contrast;
 	pushconstants.Saturation = Saturation;
+	pushconstants.VrParams = vec4(1.0f, 1.0f, 0.0f, 0.0f);
 
 	return pushconstants;
 }
@@ -1522,7 +1526,7 @@ void VulkanRenderDevice::DrawPresentTexture(int width, int height)
 }
 
 #ifdef DXE_OPENXR
-void VulkanRenderDevice::PresentToOpenXR(VkImage dstImage, VkFramebuffer dstFB, int dstWidth, int dstHeight, bool alphaClear)
+void VulkanRenderDevice::PresentToOpenXR(VkImage dstImage, VkFramebuffer dstFB, int dstWidth, int dstHeight, bool alphaClear, float uvScaleX, float uvScaleY, float minAlpha)
 {
 	DrawBatch(Commands->GetDrawCommands());
 	Commands->GetDrawCommands()->endRenderPass();
@@ -1532,6 +1536,7 @@ void VulkanRenderDevice::PresentToOpenXR(VkImage dstImage, VkFramebuffer dstFB, 
 	PresentPushConstants pushconstants = GetPresentPushConstants();
 	int vrFlags = (alphaClear ? 1 : 0) | (OpenXRSystem::Get().GetSwapchainFormat() == VK_FORMAT_R8G8B8A8_SRGB ? 2 : 0);
 	pushconstants.Padding = (float)vrFlags;
+	pushconstants.VrParams = vec4(uvScaleX, uvScaleY, minAlpha, 0.0f);
 	int presentShader = 0;
 	if (GammaMode == 1) presentShader |= 2;
 	if (pushconstants.Contrast != 1.0f || pushconstants.Saturation != 1.0f) presentShader |= 4;

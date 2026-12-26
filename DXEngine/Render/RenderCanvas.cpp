@@ -1,6 +1,9 @@
 
 #include "Precomp.h"
 #include "RenderSubsystem.h"
+#ifdef DXE_OPENXR
+#include "VR/OpenXRSystem.h"
+#endif
 #include "VisibleMesh.h"
 #include "RenderDevice/RenderDevice.h"
 #include "Packages/Engine/Actors/Pawn/UPlayerPawn.h"
@@ -83,7 +86,9 @@ void RenderSubsystem::RenderOverlays()
 	{
 		Device->ClearZ();
 		UActor* target = player->ViewTarget() ? player->ViewTarget() : player;
+		InRenderOverlays = true;
 		CallEvent(target, EventName::RenderOverlays, { ExpressionValue::ObjectValue(engine->canvas) });
+		InRenderOverlays = false;
 	}
 }
 
@@ -405,7 +410,38 @@ void RenderSubsystem::DrawActor(UActor* actor, bool ClearZ, bool hideAfter, cons
 	VisibleMesh vismesh;
 	vismesh.Wire = wire;
 	vismesh.OnItsOwn = true;
+
+#ifdef DXE_OPENXR
+	vec3 savedLoc = actor->Location();
+	bool attachedToHand = false;
+	if (InRenderOverlays && !constrain && OpenXRSystem::Get().IsGameplayActive() && OpenXRSystem::Get().HasRightAimPose())
+	{
+		vec3 handOffset(0.0f);
+		Coords handCoords;
+		Rotator handRot;
+		OpenXRSystem::PoseToUE1Coords(OpenXRSystem::Get().GetRightAimPose(), VrBaseYawUE, handOffset, handCoords, handRot);
+		// Rotate +7 degrees to the right around hand Up so Deus Ex's flat-screen
+		// weapon models align straight with the Touch controller & laser sight
+		const float yawCorr = radians(7.0f);
+		const float cy = std::cos(yawCorr), sy = std::sin(yawCorr);
+		vec3 corrX = handCoords.XAxis * cy + handCoords.YAxis * sy;
+		vec3 corrY = -handCoords.XAxis * sy + handCoords.YAxis * cy;
+		handCoords.XAxis = normalize(corrX);
+		handCoords.YAxis = normalize(corrY);
+		// Place the 3D weapon grip directly at the tracked right Touch controller
+		actor->Location() = VrBaseCamLoc + handOffset + handCoords.XAxis * 2.0f - handCoords.ZAxis * 1.5f;
+		vismesh.UseCustomRotation = true;
+		vismesh.CustomRotation = handCoords;
+		attachedToHand = true;
+	}
+#endif
+
 	vismesh.DrawMesh(&sceneFrame, actor, MeshPass::FaceOrder);
+
+#ifdef DXE_OPENXR
+	if (attachedToHand)
+		actor->Location() = savedLoc;
+#endif
 	actor->bHidden() = hideAfter || oldHidden;
 
 	sceneFrame.Frame = scene;

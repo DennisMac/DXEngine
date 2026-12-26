@@ -231,6 +231,7 @@ std::string FileResource::readAllText(const std::string& filename)
 				float Padding; // GammaCorrection kept at 16 bytes
 				float HdrScale;
 				vec4 GammaCorrection;
+				vec4 VrParams;
 			};
 
 			layout(binding = 0) uniform sampler2D texSampler;
@@ -313,7 +314,8 @@ std::string FileResource::readAllText(const std::string& filename)
 
 			void main()
 			{
-				vec4 src = texture(texSampler, texCoord);
+				vec2 uv = texCoord * VrParams.xy;
+				vec4 src = texture(texSampler, uv);
 				vec3 color = gammaCorrect(colorCorrect(src.rgb));
 				int vrFlags = int(Padding + 0.5f);
 				bool alphaMask = (vrFlags & 1) != 0;
@@ -323,6 +325,7 @@ std::string FileResource::readAllText(const std::string& filename)
 				{
 					float peak = max(max(src.r, src.g), src.b);
 					outAlpha = (peak > 0.004f || src.a > 0.01f) ? 1.0f : 0.0f;
+					outAlpha = max(outAlpha, VrParams.z);
 				}
 			#if defined(HDR_MODE)
 				outColor = vec4(linearHdr(color), outAlpha);

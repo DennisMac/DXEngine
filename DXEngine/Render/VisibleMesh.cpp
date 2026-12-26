@@ -173,11 +173,12 @@ bool VisibleMesh::DrawMesh(VisibleFrame* frame, UActor* actor, MeshPass pass)
 
 	// DrawDebugInfo(frame, actor);
 
-	mat4 objectToWorld = mat4::translate(actor->Location() + actor->PrePivot()) * Coords::Rotation(actor->Rotation()).ToMatrix() * mat4::scale(actor->DrawScale());
+	mat4 actorRotMat = UseCustomRotation ? CustomRotation.ToMatrix() : Coords::Rotation(actor->Rotation()).ToMatrix();
+	mat4 objectToWorld = mat4::translate(actor->Location() + actor->PrePivot()) * actorRotMat * mat4::scale(actor->DrawScale());
 	mat4 meshToWorld = objectToWorld * mesh->meshToObject;
 
 	// Note: using transpose seems to be wrong here
-	mat3 meshNormalToWorld = mat3(Coords::Rotation(actor->Rotation()).ToMatrix() * Coords::Rotation(mesh->RotOrigin).ToMatrix());
+	mat3 meshNormalToWorld = mat3(actorRotMat * Coords::Rotation(mesh->RotOrigin).ToMatrix());
 
 	bool needsTranslucentPass = DrawMeshAtLocation(frame, actor, actor, mesh, meshToWorld, meshNormalToWorld, pass);
 	// Worked out ahead, the actor's own mesh alone (MeshPrep)

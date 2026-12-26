@@ -111,6 +111,18 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 				vrViewer && vrViewer->XLevel() == engine->Level &&
 				(!engine->dxRootWindow || engine->dxRootWindow->bRender());
 
+			// Keep viewport at the crisp 1280x960 (4:3, 2x scale) UI size permanently in VR
+			// so URootWindow layout, rendering, and 6DoF laser-pointer hit-testing always match 1:1
+			// (3D stereo eyes use Device->GetRenderWidth/Height directly via UseOpenXRFov).
+			int hudW = xr.GetHudWidth();
+			int hudH = xr.GetHudHeight();
+			if (hudW > 0 && hudH > 0)
+			{
+				engine->viewport->SetViewportRect(0, 0, hudW, hudH);
+				if (engine->dxRootWindow)
+					engine->dxRootWindow->ResizeRoot();
+			}
+
 			// Run PreRender once BEFORE saving base camera pose so scripts/cutscenes
 			// update CameraLocation & CameraRotation cleanly before both eyes render
 			Device->OverrideRenderWidth = xr.GetEyeWidth();
@@ -137,6 +149,8 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 					Coords camToWorld;
 					Rotator hmdRot;
 					int baseYaw = xr.IsGameplayActive() ? xr.GetBodyYawUE() : baseCamRot.Yaw;
+					VrBaseCamLoc = baseCamLoc;
+					VrBaseYawUE = baseYaw;
 					OpenXRSystem::PoseToUE1Coords(view.pose, baseYaw, worldOffset, camToWorld, hmdRot);
 
 					engine->CameraLocation = baseCamLoc + worldOffset;
@@ -158,7 +172,8 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 					ResetCanvas();
 
 					DrawScene();
-					// 3D laser sight from the right Touch controller when aiming in VR gameplay
+					// 3D laser sight from the right Touch controller (stops on walls/items,
+					// turns bright gold when pointing directly at an interactive actor/pickup)
 					if (xr.IsGameplayActive() && xr.HasRightAimPose())
 					{
 						vec3 handOffset(0.0f);
@@ -166,13 +181,13 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 						Rotator handRot;
 						OpenXRSystem::PoseToUE1Coords(xr.GetRightAimPose(), baseYaw, handOffset, handCoords, handRot);
 						vec3 handStart = baseCamLoc + handOffset;
-						vec3 handEnd = handStart + handCoords.XAxis * 600.0f;
+						vec3 handEnd = xr.HasLaserHit() ? xr.GetLaserEnd() : (handStart + handCoords.XAxis * 600.0f);
+						vec4 beamColor = xr.IsLaserOnActor() ? vec4(1.0f, 0.90f, 0.20f, 1.0f) : vec4(0.15f, 0.95f, 0.85f, 1.0f);
 						Device->SetSceneNode(&MainView);
-						Device->Draw3DLine(&MainView, vec4(0.15f, 0.95f, 0.85f, 1.0f), 0, handStart, handEnd);
+						Device->Draw3DLine(&MainView, beamColor, 0, handStart, handEnd);
 					}
 					RenderOverlays();
 					Device->TakeBloom();
-					PostRenderFlash();
 					Device->EndFlash();
 
 					vkDev->PresentToOpenXR(eyeImg, eyeFB, eyeW, eyeH, false);
@@ -188,22 +203,31 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 			engine->CameraLocation = baseCamLoc;
 			engine->CameraRotation = baseCamRot;
 
-			// 2D HUD / Menu / Conversation quad layer
+			// 2D HUD / Menu / Conversation quad layer (rendered at crisp 2x-scaled 1280x960 4:3
+			// inside the existing eye SceneTextures with zero target recreation!)
 			VkImage hudImg = VK_NULL_HANDLE;
 			VkFramebuffer hudFB = VK_NULL_HANDLE;
-			int hudW = 0, hudH = 0;
-			if (xr.AcquireHud(hudImg, hudFB, hudW, hudH))
+			int acqHudW = 0, acqHudH = 0;
+			if (xr.AcquireHud(hudImg, hudFB, acqHudW, acqHudH))
 			{
-				Device->OverrideRenderWidth = hudW;
-				Device->OverrideRenderHeight = hudH;
+				int eyeW = xr.GetEyeWidth();
+				int eyeH = xr.GetEyeHeight();
+				Device->OverrideRenderWidth = eyeW;
+				Device->OverrideRenderHeight = eyeH;
 				Device->SetOpenXRFov(false, 0, 0, 0, 0);
 
 				Device->Lock(vec4(0.5f, 0.5f, 0.5f, 0.0f), vec4(0.0f), vec4(0.0f, 0.0f, 0.0f, worldVisible ? 0.0f : 1.0f));
 				FrameInProgress = true;
 				ResetCanvas();
+				if (engine->console->bNoDrawWorld() == false)
+					PostRenderFlash();
 				PostRender();
-				vkDev->PresentToOpenXR(hudImg, hudFB, hudW, hudH, worldVisible);
+
+				float uvScaleX = (float)acqHudW / (float)std::max(eyeW, 1);
+				float uvScaleY = (float)acqHudH / (float)std::max(eyeH, 1);
+				vkDev->PresentToOpenXR(hudImg, hudFB, acqHudW, acqHudH, worldVisible, uvScaleX, uvScaleY, 0.0f);
 				FrameInProgress = false;
+
 				xr.ReleaseHud();
 				renderedHud = true;
 			}
@@ -211,7 +235,7 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 			FrameDrawn = true;
 		}
 
-		bool menuWorldLocked = engine->dxRootWindow && engine->dxRootWindow->IsKeyboardGrabbed();
+		bool menuWorldLocked = engine->dxRootWindow && engine->dxRootWindow->IsKeyboardGrabbed() && !engine->dxRootWindow->RenderViewportSet;
 		xr.EndFrame(renderedEyes, renderedHud, !worldVisible, menuWorldLocked);
 		return;
 	}

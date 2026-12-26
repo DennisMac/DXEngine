@@ -122,6 +122,9 @@ public:
 	Coords CustomCameraToWorld = {};
 	bool UseOpenXRFov = false;
 	float OpenXRFovLeft = 0.0f, OpenXRFovRight = 0.0f, OpenXRFovUp = 0.0f, OpenXRFovDown = 0.0f;
+	bool InRenderOverlays = false;
+	vec3 VrBaseCamLoc = vec3(0.0f);
+	int VrBaseYawUE = 0;
 
 	// The threads a scene's meshes are worked out on ahead of their draws
 	// (VisibleFrame::StartMeshes), made with the first scene: the CPUs the

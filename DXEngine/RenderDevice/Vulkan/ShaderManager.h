@@ -33,6 +33,7 @@ struct PresentPushConstants
 	float Padding; // GammaCorrection kept at 16 bytes
 	float HdrScale;
 	vec4 GammaCorrection;
+	vec4 VrParams; // xy = UV scale, z = min alpha for dialog/menu backing
 };
 
 struct BloomPushConstants
