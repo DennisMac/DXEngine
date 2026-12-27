@@ -91,7 +91,7 @@ public:
 	float OpenXRFovLeft = 0.0f, OpenXRFovRight = 0.0f, OpenXRFovUp = 0.0f, OpenXRFovDown = 0.0f;
 
 #ifdef DXE_OPENXR
-	void PresentToOpenXR(VkImage dstImage, VkFramebuffer dstFB, int dstWidth, int dstHeight, bool alphaClear, float uvScaleX = 1.0f, float uvScaleY = 1.0f, float minAlpha = 0.0f);
+	void PresentToOpenXR(VkImage dstImage, VkFramebuffer dstFB, int dstWidth, int dstHeight, bool alphaClear, float uvScaleX = 1.0f, float uvScaleY = 1.0f, float minAlpha = 0.0f, float hudOpacity = 1.0f);
 #endif
 
 	struct

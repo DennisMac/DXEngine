@@ -225,7 +225,10 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 
 				float uvScaleX = (float)acqHudW / (float)std::max(eyeW, 1);
 				float uvScaleY = (float)acqHudH / (float)std::max(eyeH, 1);
-				vkDev->PresentToOpenXR(hudImg, hudFB, acqHudW, acqHudH, worldVisible, uvScaleX, uvScaleY, 0.0f);
+				bool uiOrDialogOpen = engine->dxRootWindow &&
+					(engine->dxRootWindow->IsKeyboardGrabbed() || engine->dxRootWindow->RenderViewportSet);
+				float hudOpacity = uiOrDialogOpen ? 1.0f : 0.35f;
+				vkDev->PresentToOpenXR(hudImg, hudFB, acqHudW, acqHudH, worldVisible, uvScaleX, uvScaleY, 0.0f, hudOpacity);
 				FrameInProgress = false;
 
 				xr.ReleaseHud();
