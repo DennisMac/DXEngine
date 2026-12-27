@@ -219,15 +219,58 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 				Device->Lock(vec4(0.5f, 0.5f, 0.5f, 0.0f), vec4(0.0f), vec4(0.0f, 0.0f, 0.0f, worldVisible ? 0.0f : 1.0f));
 				FrameInProgress = true;
 				ResetCanvas();
+
+				// Set MainView to the exact cyclopean ViewSpace HUD quad frustum so
+				// UWindow::ConvertVectorToCoordinates (Frob highlight box, target brackets)
+				// projects 3D world items onto the exact matching spot on the 8.0m HUD quad!
+				if (worldVisible)
+				{
+					const XrView& vL = xr.GetEyeView(0);
+					const XrView& vR = xr.GetEyeView(1);
+					XrPosef centerPose = vL.pose;
+					centerPose.position.x = 0.5f * (vL.pose.position.x + vR.pose.position.x);
+					centerPose.position.y = 0.5f * (vL.pose.position.y + vR.pose.position.y);
+					centerPose.position.z = 0.5f * (vL.pose.position.z + vR.pose.position.z);
+
+					int baseYaw = xr.IsGameplayActive() ? xr.GetBodyYawUE() : baseCamRot.Yaw;
+					vec3 centerOffset(0.0f);
+					Coords centerCamToWorld;
+					Rotator centerRot;
+					OpenXRSystem::PoseToUE1Coords(centerPose, baseYaw, centerOffset, centerCamToWorld, centerRot);
+					vec3 centerCamLoc = baseCamLoc + centerOffset;
+
+					float aspect = (float)acqHudH / (float)std::max(acqHudW, 1);
+					float hudHalfW = 5.90f * 0.5f;
+					float hudHalfH = (5.90f * aspect) * 0.5f;
+					float tanL = -hudHalfW / 8.0f;
+					float tanR =  hudHalfW / 8.0f;
+					float tanU = ( hudHalfH - 0.15f) / 8.0f;
+					float tanD = (-hudHalfH - 0.15f) / 8.0f;
+
+					MainView.XB = 0;
+					MainView.YB = 0;
+					MainView.X = acqHudW;
+					MainView.Y = acqHudH;
+					MainView.FX = (float)acqHudW;
+					MainView.FY = (float)acqHudH;
+					MainView.FX2 = MainView.FX * 0.5f;
+					MainView.FY2 = MainView.FY * 0.5f;
+					MainView.ObjectToWorld = mat4::identity();
+					MainView.WorldToView = Coords::ViewToRenderDev().ToMatrix() * centerCamToWorld.Inverse().ToMatrix() * Coords::Location(centerCamLoc).ToMatrix();
+					MainView.Projection = mat4::frustum(tanL, tanR, -tanU, -tanD, 1.0f, 32768.0f, handedness::left, clipzrange::zero_positive_w);
+				}
+
 				if (engine->console->bNoDrawWorld() == false)
 					PostRenderFlash();
 				PostRender();
+				if (xr.IsOverlayOpen())
+					xr.DrawOverlay(this, engine);
 
 				float uvScaleX = (float)acqHudW / (float)std::max(eyeW, 1);
 				float uvScaleY = (float)acqHudH / (float)std::max(eyeH, 1);
 				bool uiOrDialogOpen = engine->dxRootWindow &&
 					(engine->dxRootWindow->IsKeyboardGrabbed() || engine->dxRootWindow->RenderViewportSet);
-				float hudOpacity = uiOrDialogOpen ? 1.0f : 0.35f;
+				float hudOpacity = (uiOrDialogOpen || xr.IsOverlayOpen()) ? 1.0f : xr.GetHudOpacity();
 				vkDev->PresentToOpenXR(hudImg, hudFB, acqHudW, acqHudH, worldVisible, uvScaleX, uvScaleY, 0.0f, hudOpacity);
 				FrameInProgress = false;
 
@@ -238,7 +281,8 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 			FrameDrawn = true;
 		}
 
-		bool menuWorldLocked = engine->dxRootWindow && engine->dxRootWindow->IsKeyboardGrabbed() && !engine->dxRootWindow->RenderViewportSet;
+		bool menuWorldLocked = xr.IsPaletteOpen() ||
+			(engine->dxRootWindow && engine->dxRootWindow->IsKeyboardGrabbed() && !engine->dxRootWindow->RenderViewportSet);
 		xr.EndFrame(renderedEyes, renderedHud, !worldVisible, menuWorldLocked);
 		return;
 	}

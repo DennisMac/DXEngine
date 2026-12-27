@@ -19,6 +19,7 @@
 
 class VulkanRenderDevice;
 class Engine;
+class RenderSubsystem;
 
 struct OpenXRSwapchain
 {
@@ -89,6 +90,13 @@ public:
 	vec3 GetLaserEnd() const { return LastLaserEnd; }
 	bool IsLaserOnActor() const { return LastLaserOnActor; }
 	void PulseHaptics(bool rightHand, float amplitude, int64_t durationNs, float frequencyHz = XR_FREQUENCY_UNSPECIFIED);
+
+	// B-button VR Control Palette & Virtual Keyboard overlay
+	bool IsPaletteOpen() const { return VrPaletteOpen; }
+	bool IsKeyboardOpen() const { return VrKeyboardOpen; }
+	bool IsOverlayOpen() const { return VrPaletteOpen || VrKeyboardOpen; }
+	float GetHudOpacity() const { return HudOpacity; }
+	void DrawOverlay(RenderSubsystem* render, Engine* engine);
 
 	// Converts an OpenXR pose (right-handed Y-up, -Z forward, meters) into
 	// exact UE1 world-space offset and camera-to-world Coords (zero Euler/gimbal error),
@@ -196,6 +204,24 @@ private:
 	bool LastLaserValid = false;
 	bool LastLaserOnActor = false;
 	vec3 LastLaserEnd = vec3(0.0f);
+
+	// VR Control Palette (B button in gameplay) & Virtual Keyboard (Y in UI or Keyboard tab)
+	bool VrPaletteOpen = false;
+	bool VrPalettePausedGame = false;
+	bool VrKeyboardOpen = false;
+	bool VrKeyboardShift = false;
+	float HudOpacity = 0.35f;
+	float OverlayCursorX = 640.0f;
+	float OverlayCursorY = 480.0f;
+	bool PrevOverlayClick = false;
+	int PendingKey = 0; // EInputKey queued for next unpaused frame
+	int PendingKeyFrames = 0;
+
+	void OpenPalette(Engine* engine);
+	void ClosePalette(Engine* engine);
+	bool IntersectQuadUV(float& outU, float& outV) const;
+	void HandleOverlayInput(Engine* engine, float lx, float ly, float rx, float ry, bool clickDown, bool recenterDown);
+	void QueueKeyTap(int key);
 };
 
 #endif // DXE_OPENXR

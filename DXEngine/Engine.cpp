@@ -4,6 +4,9 @@
 #endif
 #include "Precomp.h"
 #include "Engine.h"
+#ifdef DXE_OPENXR
+#include "VR/OpenXRSystem.h"
+#endif
 #include "GC/ObjectTable.h"
 #include "Timeline.h"
 #include "Utils/File.h"
@@ -1405,6 +1408,11 @@ void Engine::Draw(float realTimeElapsed, float levelElapsed, const NetPendingLev
 	render->BeginFrameStats();
 	TickConsole(realTimeElapsed);
 
+#ifdef DXE_OPENXR
+	if (OpenXRSystem::Get().IsActive() && OpenXRSystem::Get().GetHudWidth() > 0 && OpenXRSystem::Get().GetHudHeight() > 0)
+		viewport->SetViewportRect(0, 0, OpenXRSystem::Get().GetHudWidth(), OpenXRSystem::Get().GetHudHeight());
+	else
+#endif
 	viewport->SetViewportRect(0, 0, window->GetPixelWidth(), window->GetPixelHeight());
 	render->DrawGame(levelElapsed);
 	X87::Single = false;
@@ -1436,6 +1444,11 @@ void Engine::PaintProgress()
 	X87::Single = true;
 	render->BeginFrameStats();
 	TickConsole(0.0f);
+#ifdef DXE_OPENXR
+	if (OpenXRSystem::Get().IsActive() && OpenXRSystem::Get().GetHudWidth() > 0 && OpenXRSystem::Get().GetHudHeight() > 0)
+		viewport->SetViewportRect(0, 0, OpenXRSystem::Get().GetHudWidth(), OpenXRSystem::Get().GetHudHeight());
+	else
+#endif
 	viewport->SetViewportRect(0, 0, window->GetPixelWidth(), window->GetPixelHeight());
 	render->DrawGame(0.0f);
 	X87::Single = false;

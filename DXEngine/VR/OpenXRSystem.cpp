@@ -4,10 +4,13 @@
 #include "OpenXRSystem.h"
 #include "Engine.h"
 #include "Packages/Engine/UViewport.h"
+#include "Packages/Engine/UCanvas.h"
+#include "Packages/Engine/Resources/UFont.h"
 #include "Packages/Engine/Actors/Pawn/UPlayerPawn.h"
 #include "Packages/Engine/Resources/Level/ULevel.h"
 #include "Collision/TopLevel/CollisionHit.h"
 #include "Packages/Extension/Windows/TabGroup/URootWindow.h"
+#include "Render/RenderSubsystem.h"
 #include "RenderDevice/Vulkan/VulkanRenderDevice.h"
 #include "Utils/Logger.h"
 #include <dxwidgets/window/window.h>
@@ -234,10 +237,11 @@ bool OpenXRSystem::InitSession(VulkanRenderDevice* renderer)
 			return false;
 	}
 
-	// Crisp 4:3 1280x960 HUD swapchain (exact 2x virtual scale for Deus Ex's native
-	// 640x480 UI layout: 2x larger fonts, dialogs, and HUD elements in VR!)
-	int hudW = std::min(1280, eyeW);
-	int hudH = std::min(960, eyeH);
+	// Crisp exact-4:3 HUD swapchain (up to 1440x1080 -> 720x540 virtual at 2x scale),
+	// always strictly preserving 4:3 even if eyeW < 1440 so the right edge never crops!
+	int hudW = std::min(1440, eyeW) & ~7;
+	int hudH = std::min(1080, (hudW * 3) / 4) & ~7;
+	hudW = std::min(hudW, (hudH * 4) / 3) & ~7;
 	if (!CreateSwapchain(renderer, HudSwapchain, hudW, hudH, SwapchainFormat, presentRP))
 		return false;
 
@@ -511,23 +515,9 @@ void OpenXRSystem::PollActions(Engine* engine)
 	bool rClick = getBool(RightThumbClickAction);
 	bool menuBtn = getBool(MenuButtonAction);
 
-	// GamepadAxis expects right/down positive; OpenXR thumbstick is right/up positive
-	backend->SimulateGamepadAxis(GamepadAxis::LeftX, lx);
-	backend->SimulateGamepadAxis(GamepadAxis::LeftY, -ly);
-	backend->SimulateGamepadAxis(GamepadAxis::RightX, rx);
-	backend->SimulateGamepadAxis(GamepadAxis::RightY, -ry);
-	backend->SimulateGamepadAxis(GamepadAxis::LeftTrigger, lTrig);
-	backend->SimulateGamepadAxis(GamepadAxis::RightTrigger, rTrig);
-
-	backend->SimulateGamepadButton(GamepadButton::LeftShoulder, lGrip > 0.5f);
-	backend->SimulateGamepadButton(GamepadButton::RightShoulder, rGrip > 0.5f);
-	backend->SimulateGamepadButton(GamepadButton::A, btnA);
-	backend->SimulateGamepadButton(GamepadButton::B, btnB);
-	backend->SimulateGamepadButton(GamepadButton::X, btnX);
-	backend->SimulateGamepadButton(GamepadButton::Y, btnY);
-	backend->SimulateGamepadButton(GamepadButton::LeftStick, lClick);
-	backend->SimulateGamepadButton(GamepadButton::RightStick, rClick);
-	backend->SimulateGamepadButton(GamepadButton::Start, menuBtn);
+	// Note: OpenXRSystem drives Engine directly below; do NOT also feed
+	// DisplayBackend::SimulateGamepad* or GamepadInput will fire duplicate
+	// bindings (e.g. GamepadButton::Y/B sending Escape and closing Goals/Inventory).
 
 	if (RightAimSpace != XR_NULL_HANDLE && FrameState.predictedDisplayTime > 0)
 	{
@@ -563,8 +553,20 @@ void OpenXRSystem::PollActions(Engine* engine)
 			prev = down;
 		};
 
-		// Release held movement keys if we just opened a menu
-		if (uiOpen && !PrevUiOpen)
+		// Flush any queued one-shot key tap from the VR Control Palette
+		if (PendingKeyFrames > 0)
+		{
+			if (PendingKeyFrames == 2)
+				engine->OnWindowKeyDown((EInputKey)PendingKey);
+			else if (PendingKeyFrames == 1)
+				engine->OnWindowKeyUp((EInputKey)PendingKey);
+			PendingKeyFrames--;
+			if (PendingKeyFrames == 0)
+				PendingKey = 0;
+		}
+
+		// Release held movement keys if we just opened a menu or palette
+		if ((uiOpen || VrPaletteOpen) && !PrevUiOpen)
 		{
 			sendKey(IK_W, false, PrevMoveFwd);
 			sendKey(IK_S, false, PrevMoveBack);
@@ -572,9 +574,12 @@ void OpenXRSystem::PollActions(Engine* engine)
 			sendKey(IK_D, false, PrevMoveRight);
 			CursorRemX = CursorRemY = SmoothTurnRem = 0.0f;
 		}
-		PrevUiOpen = uiOpen;
+		PrevUiOpen = uiOpen || VrPaletteOpen;
 
-		// Left Menu button always acts as Escape (skip intro / toggle Main Menu)
+		// Left Menu button always acts as Escape (skip intro / toggle Main Menu);
+		// if the VR Control Palette is open, close it cleanly first.
+		if (menuBtn && !PrevMenuDown && VrPaletteOpen)
+			ClosePalette(engine);
 		sendKey(IK_Escape, menuBtn, PrevMenuDown);
 
 		bool rTrigDown = rTrig > 0.5f;
@@ -582,81 +587,59 @@ void OpenXRSystem::PollActions(Engine* engine)
 		bool lGripDown = lGrip > 0.5f;
 		bool rGripDown = rGrip > 0.5f;
 
-		if (uiOpen)
+		if (VrPaletteOpen)
+		{
+			InGameplay = false;
+			if (uiOpen)
+			{
+				// A game menu opened underneath (e.g. Inventory/Goals); close our palette
+				ClosePalette(engine);
+			}
+			else if (btnB && !PrevBDown)
+			{
+				PulseHaptics(true, 0.25f, 20000000LL);
+				ClosePalette(engine);
+			}
+			else
+			{
+				bool clickDown = btnA || rTrigDown;
+				bool recenterDown = rClick && !PrevRClickDown;
+				HandleOverlayInput(engine, lx, ly, rx, ry, clickDown, recenterDown);
+			}
+
+			PrevBDown = btnB;
+			PrevADown = btnA || rTrigDown;
+			PrevXDown = btnX;
+			PrevYDown = btnY;
+			PrevLGripDown = lGripDown;
+			PrevRGripDown = rGripDown;
+			PrevRightTriggerDown = rTrigDown;
+			PrevLeftTriggerDown = lTrigDown;
+			PrevLClickDown = lClick;
+			PrevRClickDown = rClick;
+		}
+		else if (uiOpen)
 		{
 			InGameplay = false;
 
+			// Y button toggles the VR Virtual Keyboard while any Deus Ex UI menu/terminal is open
+			if (btnY && !PrevYDown)
+			{
+				VrKeyboardOpen = !VrKeyboardOpen;
+				PulseHaptics(false, 0.25f, 20000000LL);
+			}
+
 			// 6DoF Right-Hand Laser Pointer onto either the world-locked Menu Quad
 			// or the perpendicular ViewSpace Conversation/Dialog Quad
-			bool laserHit = false;
-			if (RightAimValid && engine->dxRootWindow)
+			float hitU = 0.5f, hitV = 0.5f;
+			bool laserHit = IntersectQuadUV(hitU, hitV);
+			if (laserHit && engine->dxRootWindow)
 			{
-				const auto& aq = RightAimPose.orientation;
-				vec3 rayDir(
-					-2.0f * (aq.x * aq.z + aq.w * aq.y),
-					-2.0f * (aq.y * aq.z - aq.w * aq.x),
-					-(1.0f - 2.0f * (aq.x * aq.x + aq.y * aq.y)));
-				vec3 rayOrig(RightAimPose.position.x, RightAimPose.position.y, RightAimPose.position.z);
-
-				vec3 quadCenter, qRight, qUp, qNormal;
-				float quadW, quadH;
-				if (MenuPoseCaptured)
-				{
-					quadCenter = vec3(MenuQuadPose.position.x, MenuQuadPose.position.y, MenuQuadPose.position.z);
-					float cy = std::cos(MenuQuadYaw), sy = std::sin(MenuQuadYaw);
-					qRight = vec3(cy, 0.0f, -sy);
-					qUp = vec3(0.0f, 1.0f, 0.0f);
-					qNormal = vec3(sy, 0.0f, cy);
-					quadW = MenuQuadW;
-					quadH = MenuQuadH;
-				}
-				else
-				{
-					// Intersect against the perpendicular ViewSpace conversation/HUD quad at -8.0m
-					const auto& hq = Views[0].pose.orientation;
-					vec3 headPos(
-						0.5f * (Views[0].pose.position.x + Views[1].pose.position.x),
-						0.5f * (Views[0].pose.position.y + Views[1].pose.position.y),
-						0.5f * (Views[0].pose.position.z + Views[1].pose.position.z));
-					vec3 hRight(
-						1.0f - 2.0f * (hq.y * hq.y + hq.z * hq.z),
-						2.0f * (hq.x * hq.y + hq.w * hq.z),
-						2.0f * (hq.x * hq.z - hq.w * hq.y));
-					vec3 hUp(
-						2.0f * (hq.x * hq.y - hq.w * hq.z),
-						1.0f - 2.0f * (hq.x * hq.x + hq.z * hq.z),
-						2.0f * (hq.y * hq.z + hq.w * hq.x));
-					vec3 hFwd(
-						-2.0f * (hq.x * hq.z + hq.w * hq.y),
-						-2.0f * (hq.y * hq.z - hq.w * hq.x),
-						-(1.0f - 2.0f * (hq.x * hq.x + hq.y * hq.y)));
-					quadCenter = headPos + hFwd * 8.0f - hUp * 0.15f;
-					qRight = hRight;
-					qUp = hUp;
-					qNormal = hFwd * -1.0f;
-					float aspect = (float)HudSwapchain.Height / (float)std::max(HudSwapchain.Width, 1);
-					quadW = 5.90f;
-					quadH = quadW * aspect;
-				}
-
-				float denom = dot(rayDir, qNormal);
-				if (denom < -1e-4f)
-				{
-					float t = dot(quadCenter - rayOrig, qNormal) / denom;
-					if (t > 0.05f && t < 20.0f)
-					{
-						vec3 rel = (rayOrig + rayDir * t) - quadCenter;
-						float u = dot(rel, qRight) / std::max(quadW, 0.1f) + 0.5f;
-						float v = 0.5f - dot(rel, qUp) / std::max(quadH, 0.1f);
-						if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f)
-						{
-							engine->dxRootWindow->SetRootCursorPos(
-								u * engine->dxRootWindow->Width(),
-								v * engine->dxRootWindow->Height());
-							laserHit = true;
-						}
-					}
-				}
+				OverlayCursorX = hitU * (float)HudSwapchain.Width;
+				OverlayCursorY = hitV * (float)HudSwapchain.Height;
+				engine->dxRootWindow->SetRootCursorPos(
+					hitU * engine->dxRootWindow->Width(),
+					hitV * engine->dxRootWindow->Height());
 			}
 
 			// Thumbstick cursor fallback when not pointing at the quad (or if user pushes stick)
@@ -675,21 +658,40 @@ void OpenXRSystem::PollActions(Engine* engine)
 				CursorRemX -= dx;
 				CursorRemY -= dy;
 				if (dx != 0 || dy != 0)
+				{
 					engine->OnWindowRawMouseMove(dx, dy);
+					OverlayCursorX = clamp(OverlayCursorX + dx, 0.0f, (float)HudSwapchain.Width);
+					OverlayCursorY = clamp(OverlayCursorY + dy, 0.0f, (float)HudSwapchain.Height);
+				}
 			}
 			else
 			{
 				CursorRemX = CursorRemY = 0.0f;
 			}
 
-			// A or Right Trigger -> Left Click; X or Left Trigger -> Right Click
+			// If Virtual Keyboard is open and cursor is over the keyboard region (bottom ~45%),
+			// route trigger/A clicks to the keyboard instead of clicking the UI behind it
 			bool uiClick = btnA || rTrigDown;
-			if (uiClick && !PrevADown)
-				PulseHaptics(true, 0.25f, 20000000LL);
-			sendMouse(IK_LeftMouse, uiClick, PrevADown);
+			float kbTopPx = (530.0f / 960.0f) * (float)HudSwapchain.Height;
+			bool overKeyboard = VrKeyboardOpen && OverlayCursorY >= kbTopPx;
+			if (overKeyboard)
+			{
+				HandleOverlayInput(engine, lx, ly, rx, ry, uiClick, rClick && !PrevRClickDown);
+				sendMouse(IK_LeftMouse, false, PrevADown);
+			}
+			else
+			{
+				PrevOverlayClick = uiClick;
+				// A or Right Trigger -> Left Click; X or Left Trigger -> Right Click
+				if (uiClick && !PrevADown)
+					PulseHaptics(true, 0.25f, 20000000LL);
+				sendMouse(IK_LeftMouse, uiClick, PrevADown);
+			}
 			sendMouse(IK_RightMouse, btnX || lTrigDown, PrevXDown);
-			// B or Y -> Escape (back out of menus)
-			sendKey(IK_Escape, btnB || btnY, PrevBDown);
+			// B -> Escape (back out of menus; also closes virtual keyboard)
+			if (btnB && !PrevBDown && VrKeyboardOpen)
+				VrKeyboardOpen = false;
+			sendKey(IK_Escape, btnB, PrevBDown);
 			// Grips -> scroll up/down
 			if (lGripDown && !PrevLGripDown) engine->OnWindowMouseWheel(zeroPos, IK_MouseWheelUp);
 			if (rGripDown && !PrevRGripDown) engine->OnWindowMouseWheel(zeroPos, IK_MouseWheelDown);
@@ -706,6 +708,7 @@ void OpenXRSystem::PollActions(Engine* engine)
 		}
 		else
 		{
+			VrKeyboardOpen = false;
 			UPlayerPawn* player = engine->viewport ? engine->viewport->Actor() : nullptr;
 			bool camNearPlayer = player && !player->ViewTarget() &&
 				length(engine->CameraLocation - player->Location()) < 140.0f;
@@ -793,16 +796,61 @@ void OpenXRSystem::PollActions(Engine* engine)
 
 					if (engine->Level)
 					{
-						TraceFlags flags;
-						flags.world = true;
-						flags.movers = true;
-						flags.pawns = true;
-						flags.others = true;
-						CollisionHit hit = engine->Level->Collision.TraceFirstHit(handStart, targetPoint, player, vec3(0.0f), flags);
-						if (hit.Fraction < 1.0f)
+						auto isValidTarget = [&](UActor* a) -> bool {
+							if (!a || a == player || a->IsOwnedBy(player) || player->IsOwnedBy(a))
+								return false;
+							if (a->bHidden())
+								return false;
+							if (a->IsA("Trigger") || a->IsA("NavigationPoint") || a->IsA("ZoneInfo") || a->IsA("Info"))
+								return false;
+							return true;
+						};
+
+						// 1) Exact 0-extent trace: find nearest wall and nearest valid visible actor
+						float wallFrac = 1.0f;
+						float actorFrac = 1.0f;
+						UActor* hitActor = nullptr;
+						for (const CollisionHit& h : engine->Level->Collision.Trace(handStart, targetPoint, 0.0f, 0.0f, true, true, false))
 						{
-							targetPoint = handStart + (targetPoint - handStart) * hit.Fraction;
-							LastLaserOnActor = (hit.Actor != nullptr);
+							if (!h.Actor)
+							{
+								wallFrac = h.Fraction;
+								break;
+							}
+							if (isValidTarget(h.Actor))
+							{
+								actorFrac = h.Fraction;
+								hitActor = h.Actor;
+								break;
+							}
+						}
+
+						if (hitActor && actorFrac <= wallFrac)
+						{
+							targetPoint = handStart + (targetPoint - handStart) * actorFrac;
+							LastLaserOnActor = true;
+						}
+						else
+						{
+							if (wallFrac < 1.0f)
+								targetPoint = handStart + (targetPoint - handStart) * wallFrac;
+
+							// 2) Gentle 6 UU (~11cm) magnetism for small frobbable pickups/props
+							// within reach (180 UU) before the wall so tiny items lock on reliably
+							vec3 frobEnd = handStart + handDir * std::min(length(targetPoint - handStart), 180.0f);
+							for (const CollisionHit& h : engine->Level->Collision.Trace(handStart, frobEnd, 6.0f, 6.0f, true, false, false))
+							{
+								if (!isValidTarget(h.Actor))
+									continue;
+								if (h.Actor->IsA("Inventory") || h.Actor->IsA("DeusExDecoration") ||
+									h.Actor->IsA("DeusExMover") || h.Actor->IsA("ScriptedPawn") ||
+									h.Actor->IsA("ElectronicDevices"))
+								{
+									targetPoint = h.Actor->Location();
+									LastLaserOnActor = true;
+									break;
+								}
+							}
 						}
 					}
 					LastLaserEnd = targetPoint;
@@ -850,16 +898,23 @@ void OpenXRSystem::PollActions(Engine* engine)
 			PrevBeltUp = beltUp;
 			PrevBeltDown = beltDown;
 
-			// B -> Escape (skips intro / opens Main Menu)
-			sendKey(IK_Escape, btnB, PrevBDown);
+			// B -> Open VR Control Palette (Left Menu stays Escape / Main Menu)
+			if (btnB && !PrevBDown)
+			{
+				PulseHaptics(true, 0.25f, 20000000LL);
+				OpenPalette(engine);
+			}
+			PrevBDown = btnB;
 			// A -> Space (Jump / skip)
 			sendKey(IK_Space, btnA, PrevADown);
-			// X -> I (Inventory)
-			sendKey(IK_I, btnX, PrevXDown);
-			// Y -> G (Goals / Notes)
-			sendKey(IK_G, btnY, PrevYDown);
-			// Left Stick Click (L3) -> C (Crouch)
-			sendKey(IK_C, lClick, PrevLClickDown);
+			// X -> I (Inventory), Y -> G (Goals / Notes) via clean one-shot tap so the key
+			// is always released cleanly even after uiOpen transitions to true on the next frame
+			if (btnX && !PrevXDown) QueueKeyTap(IK_I);
+			PrevXDown = btnX;
+			if (btnY && !PrevYDown) QueueKeyTap(IK_G);
+			PrevYDown = btnY;
+			// Left Stick Click (L3) -> X (Duck / Crouch in stock DefUser.ini)
+			sendKey(IK_X, lClick, PrevLClickDown);
 			// Damage haptics on both hands whenever player health drops
 			if (player && InGameplay)
 			{
@@ -883,8 +938,8 @@ void OpenXRSystem::PollActions(Engine* engine)
 				PulseHaptics(false, 0.35f, 30000000LL);
 			sendMouse(IK_LeftMouse, rTrigDown, PrevRightTriggerDown);
 			sendMouse(IK_RightMouse, lTrigDown, PrevLeftTriggerDown);
-			// Right Grip -> R (Reload), Left Grip -> F12 (Augmentation Light / Flashlight)
-			sendKey(IK_R, rGripDown, PrevRGripDown);
+			// Right Grip -> Semicolon (ReloadWeapon in stock DefUser.ini), Left Grip -> F12 (Augmentation Light / Flashlight)
+			sendKey(IK_Semicolon, rGripDown, PrevRGripDown);
 			sendKey(IK_F12, lGripDown, PrevLGripDown);
 		}
 	}
@@ -1166,6 +1221,523 @@ void OpenXRSystem::PulseHaptics(bool rightHand, float amplitude, int64_t duratio
 	XrHapticActionInfo info = { XR_TYPE_HAPTIC_ACTION_INFO };
 	info.action = act;
 	xrApplyHapticFeedback(Session, &info, (const XrHapticBaseHeader*)&vib);
+}
+
+namespace
+{
+enum class VrActionKind
+{
+	KeyTap,
+	ToggleTurn,
+	HudOpacityDown,
+	HudOpacityUp,
+	HudOpacityReset,
+	Recenter,
+	ToggleKeyboard,
+	Close,
+	CharKey,
+	ShiftKey,
+	BackSpaceKey,
+	EnterKey,
+	SpaceKey,
+};
+
+struct VrButton
+{
+	float x, y, w, h;
+	std::string label;
+	std::string sub;
+	VrActionKind kind;
+	int keyCode = 0;
+	char ch = 0;
+	bool accent = false;
+};
+
+static std::vector<VrButton> BuildPaletteButtons(bool snapTurn, float hudOpacity)
+{
+	std::vector<VrButton> btns;
+	auto add = [&](float x, float y, float w, float h, const std::string& label, const std::string& sub, VrActionKind kind, int keyCode = 0, bool accent = false) {
+		VrButton b;
+		b.x = x; b.y = y; b.w = w; b.h = h;
+		b.label = label; b.sub = sub;
+		b.kind = kind; b.keyCode = keyCode;
+		b.accent = accent;
+		btns.push_back(std::move(b));
+	};
+
+	// Header quick buttons (panel spans x=36..1244, y=26..934)
+	add(810, 42, 198, 56, "KEYBOARD", "", VrActionKind::ToggleKeyboard, 0, false);
+	add(1022, 42, 200, 56, "RESUME [B]", "", VrActionKind::Close, 0, true);
+
+	// Row 1: AUGMENTATIONS (F3 - F12)
+	const int augKeys[10] = { IK_F3, IK_F4, IK_F5, IK_F6, IK_F7, IK_F8, IK_F9, IK_F10, IK_F11, IK_F12 };
+	const char* augLabels[10] = { "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12" };
+	const char* augSubs[10]   = { "Aug 1", "Aug 2", "Aug 3", "Aug 4", "Aug 5", "Aug 6", "Aug 7", "Aug 8", "Aug 9", "Light" };
+	for (int i = 0; i < 10; i++)
+		add(58.0f + i * 117.4f, 172.0f, 107.0f, 88.0f, augLabels[i], augSubs[i], VrActionKind::KeyTap, augKeys[i]);
+
+	// Row 2: BELT SLOTS (1 - 0)
+	const int beltKeys[10] = { IK_1, IK_2, IK_3, IK_4, IK_5, IK_6, IK_7, IK_8, IK_9, IK_0 };
+	const char* beltLabels[10] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "0" };
+	for (int i = 0; i < 10; i++)
+		add(58.0f + i * 117.4f, 326.0f, 107.0f, 84.0f, beltLabels[i], "Belt", VrActionKind::KeyTap, beltKeys[i]);
+
+	// Row 3: WEAPONS & ITEMS (6 wide buttons)
+	struct KeyItem { const char* label; const char* sub; int key; };
+	const KeyItem row3[6] = {
+		{ "SWITCH AMMO",  "'",     IK_SingleQuote },
+		{ "TOGGLE SCOPE", "[",     IK_LeftBracket },
+		{ "TOGGLE LASER", "]",     IK_RightBracket },
+		{ "RELOAD",       ";",     IK_Semicolon },
+		{ "DROP ITEM",    "Tab",   IK_Tab },
+		{ "HOLSTER",      "Bksp",  IK_Backspace },
+	};
+	for (int i = 0; i < 6; i++)
+		add(58.0f + i * 195.8f, 476.0f, 185.0f, 88.0f, row3[i].label, row3[i].sub, VrActionKind::KeyTap, row3[i].key);
+
+	// Row 4: MOVEMENT & SCREENS (6 wide buttons)
+	const KeyItem row4[6] = {
+		{ "WALK / RUN",  "Caps", IK_CapsLock },
+		{ "LEAN LEFT",   "Q",    IK_Q },
+		{ "LEAN RIGHT",  "E",    IK_E },
+		{ "INVENTORY",   "I",    IK_I },
+		{ "GOALS / LOG", "G",    IK_G },
+		{ "MAIN MENU",   "Esc",  IK_Escape },
+	};
+	for (int i = 0; i < 6; i++)
+		add(58.0f + i * 195.8f, 630.0f, 185.0f, 88.0f, row4[i].label, row4[i].sub, VrActionKind::KeyTap, row4[i].key);
+
+	// Row 5: SAVES & VR SETTINGS
+	add(58.0f,  784.0f, 185.0f, 92.0f, "QUICK SAVE", "Num+", VrActionKind::KeyTap, IK_GreyPlus, true);
+	add(253.8f, 784.0f, 185.0f, 92.0f, "QUICK LOAD", "Num/", VrActionKind::KeyTap, IK_GreySlash, true);
+	add(449.6f, 784.0f, 224.0f, 92.0f, snapTurn ? "TURN: SNAP" : "TURN: SMOOTH", "Toggle", VrActionKind::ToggleTurn);
+	int pct = (int)std::lround(hudOpacity * 100.0f);
+	add(684.6f, 784.0f, 90.0f,  92.0f, "HUD -", "", VrActionKind::HudOpacityDown);
+	add(784.6f, 784.0f, 144.0f, 92.0f, "HUD " + std::to_string(pct) + "%", "Reset 35%", VrActionKind::HudOpacityReset);
+	add(938.6f, 784.0f, 90.0f,  92.0f, "HUD +", "", VrActionKind::HudOpacityUp);
+	add(1038.6f, 784.0f, 183.4f, 92.0f, "RECENTER", "R3", VrActionKind::Recenter);
+
+	return btns;
+}
+
+static std::vector<VrButton> BuildKeyboardButtons(bool shift, bool inPalette)
+{
+	std::vector<VrButton> btns;
+	const float topY = 578.0f;
+	const float keyH = 62.0f;
+	const float gap = 8.0f;
+
+	auto addRow = [&](int rowIdx, const char* chars, float startX, float keyW) {
+		float y = topY + rowIdx * (keyH + gap);
+		int len = (int)std::strlen(chars);
+		for (int i = 0; i < len; i++)
+		{
+			char c = chars[i];
+			if (shift && c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+			VrButton b;
+			b.x = startX + i * (keyW + gap);
+			b.y = y;
+			b.w = keyW;
+			b.h = keyH;
+			b.label = std::string(1, c);
+			b.kind = VrActionKind::CharKey;
+			b.ch = c;
+			btns.push_back(std::move(b));
+		}
+	};
+
+	addRow(0, "1234567890-", 58.0f, 86.0f);
+	{
+		VrButton bk;
+		bk.x = 58.0f + 11 * 94.0f; bk.y = topY; bk.w = 130.0f; bk.h = keyH;
+		bk.label = "BKSP"; bk.kind = VrActionKind::BackSpaceKey; bk.accent = true;
+		btns.push_back(std::move(bk));
+	}
+
+	addRow(1, "qwertyuiop", 96.0f, 94.0f);
+	{
+		VrButton ent;
+		ent.x = 96.0f + 10 * 102.0f; ent.y = topY + (keyH + gap); ent.w = 140.0f; ent.h = keyH;
+		ent.label = "ENTER"; ent.kind = VrActionKind::EnterKey; ent.accent = true;
+		btns.push_back(std::move(ent));
+	}
+
+	addRow(2, "asdfghjkl", 142.0f, 96.0f);
+	{
+		VrButton sh;
+		sh.x = 58.0f; sh.y = topY + 3 * (keyH + gap); sh.w = 152.0f; sh.h = keyH;
+		sh.label = shift ? "SHIFT*" : "SHIFT"; sh.kind = VrActionKind::ShiftKey; sh.accent = shift;
+		btns.push_back(std::move(sh));
+	}
+	addRow(3, "zxcvbnm._", 220.0f, 96.0f);
+
+	// Bottom row: Space + Hide Keyboard
+	{
+		float y = topY + 4 * (keyH + gap);
+		VrButton sp;
+		sp.x = 240.0f; sp.y = y; sp.w = 600.0f; sp.h = 56.0f;
+		sp.label = "SPACE"; sp.kind = VrActionKind::SpaceKey;
+		btns.push_back(std::move(sp));
+
+		VrButton cl;
+		cl.x = 920.0f; cl.y = y; cl.w = 302.0f; cl.h = 56.0f;
+		cl.label = inPalette ? "BACK TO PALETTE" : "HIDE KEYBOARD [Y]";
+		cl.kind = VrActionKind::ToggleKeyboard; cl.accent = true;
+		btns.push_back(std::move(cl));
+	}
+	return btns;
+}
+
+static void DrawSolidRect(RenderSubsystem* render, float x, float y, float w, float h, const vec4& color)
+{
+	static UnrealMipmap whiteMip;
+	if (whiteMip.Data.empty())
+	{
+		whiteMip.Width = 1;
+		whiteMip.Height = 1;
+		whiteMip.Data = { 255, 255, 255, 255 };
+	}
+	TextureInfo info;
+	info.CacheID = 0x5652574849544531ULL;
+	info.Format = TextureFormat::BGRA8;
+	info.USize = 1;
+	info.VSize = 1;
+	info.NumMips = 1;
+	info.Mips = &whiteMip;
+	render->DrawTile(info, x, y, w, h, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, color, vec4(0.0f), 0);
+}
+
+static void DrawRectBorder(RenderSubsystem* render, float x, float y, float w, float h, const vec4& c)
+{
+	render->Draw2DLine(c, 0, vec3(x, y, 1.0f), vec3(x + w, y, 1.0f));
+	render->Draw2DLine(c, 0, vec3(x + w, y, 1.0f), vec3(x + w, y + h, 1.0f));
+	render->Draw2DLine(c, 0, vec3(x + w, y + h, 1.0f), vec3(x, y + h, 1.0f));
+	render->Draw2DLine(c, 0, vec3(x, y + h, 1.0f), vec3(x, y, 1.0f));
+}
+
+static void MeasureScaledText(UFont* font, const std::string& text, float scale, float& outW, float& outH)
+{
+	outW = 0.0f;
+	outH = 0.0f;
+	if (!font)
+		return;
+	for (unsigned char c : text)
+	{
+		FontGlyph g = font->GetPageGlyph((char16_t)c);
+		if (!g.Texture)
+			g = font->GetPageGlyph((char16_t)' ');
+		outW += g.USize * scale;
+		outH = std::max(outH, g.VSize * scale);
+	}
+}
+
+static void DrawScaledText(RenderSubsystem* render, UFont* font, const std::string& text, float x, float y, float scale, const vec4& color, bool centered, float maxWidth = 0.0f)
+{
+	if (!font || text.empty())
+		return;
+	float w = 0.0f, h = 0.0f;
+	MeasureScaledText(font, text, scale, w, h);
+	if (maxWidth > 0.0f && w > maxWidth)
+	{
+		scale *= (maxWidth / w);
+		MeasureScaledText(font, text, scale, w, h);
+	}
+	float curX = centered ? (x - w * 0.5f) : x;
+	float curY = centered ? (y - h * 0.5f) : y;
+	for (unsigned char c : text)
+	{
+		FontGlyph g = font->GetPageGlyph((char16_t)c);
+		if (!g.Texture)
+		{
+			FontGlyph sp = font->GetPageGlyph((char16_t)' ');
+			curX += sp.USize * scale;
+			continue;
+		}
+		render->DrawTile(g.Texture, curX, curY, g.USize * scale, g.VSize * scale,
+			(float)g.StartU, (float)g.StartV, (float)g.USize, (float)g.VSize,
+			1.0f, color, vec4(0.0f), PF_NoSmooth | PF_Masked);
+		curX += g.USize * scale;
+	}
+}
+} // namespace
+
+void OpenXRSystem::OpenPalette(Engine* engine)
+{
+	VrPaletteOpen = true;
+	VrKeyboardOpen = false;
+	MenuPoseCaptured = false; // anchor fresh in front of user
+	OverlayCursorX = HudSwapchain.Width * 0.5f;
+	OverlayCursorY = HudSwapchain.Height * 0.5f;
+	PrevOverlayClick = false;
+	if (engine)
+	{
+		engine->SetPause(true);
+		VrPalettePausedGame = true;
+	}
+}
+
+void OpenXRSystem::ClosePalette(Engine* engine)
+{
+	VrPaletteOpen = false;
+	VrKeyboardOpen = false;
+	if (engine && VrPalettePausedGame)
+	{
+		engine->SetPause(false);
+		VrPalettePausedGame = false;
+	}
+}
+
+void OpenXRSystem::QueueKeyTap(int key)
+{
+	PendingKey = key;
+	PendingKeyFrames = 2;
+}
+
+bool OpenXRSystem::IntersectQuadUV(float& outU, float& outV) const
+{
+	if (!RightAimValid)
+		return false;
+
+	const auto& aq = RightAimPose.orientation;
+	vec3 rayDir(
+		-2.0f * (aq.x * aq.z + aq.w * aq.y),
+		-2.0f * (aq.y * aq.z - aq.w * aq.x),
+		-(1.0f - 2.0f * (aq.x * aq.x + aq.y * aq.y)));
+	vec3 rayOrig(RightAimPose.position.x, RightAimPose.position.y, RightAimPose.position.z);
+
+	vec3 quadCenter, qRight, qUp, qNormal;
+	float quadW, quadH;
+	if (MenuPoseCaptured)
+	{
+		quadCenter = vec3(MenuQuadPose.position.x, MenuQuadPose.position.y, MenuQuadPose.position.z);
+		float cy = std::cos(MenuQuadYaw), sy = std::sin(MenuQuadYaw);
+		qRight = vec3(cy, 0.0f, -sy);
+		qUp = vec3(0.0f, 1.0f, 0.0f);
+		qNormal = vec3(sy, 0.0f, cy);
+		quadW = MenuQuadW;
+		quadH = MenuQuadH;
+	}
+	else
+	{
+		const auto& hq = Views[0].pose.orientation;
+		vec3 headPos(
+			0.5f * (Views[0].pose.position.x + Views[1].pose.position.x),
+			0.5f * (Views[0].pose.position.y + Views[1].pose.position.y),
+			0.5f * (Views[0].pose.position.z + Views[1].pose.position.z));
+		vec3 hRight(
+			1.0f - 2.0f * (hq.y * hq.y + hq.z * hq.z),
+			2.0f * (hq.x * hq.y + hq.w * hq.z),
+			2.0f * (hq.x * hq.z - hq.w * hq.y));
+		vec3 hUp(
+			2.0f * (hq.x * hq.y - hq.w * hq.z),
+			1.0f - 2.0f * (hq.x * hq.x + hq.z * hq.z),
+			2.0f * (hq.y * hq.z + hq.w * hq.x));
+		vec3 hFwd(
+			-2.0f * (hq.x * hq.z + hq.w * hq.y),
+			-2.0f * (hq.y * hq.z - hq.w * hq.x),
+			-(1.0f - 2.0f * (hq.x * hq.x + hq.y * hq.y)));
+		quadCenter = headPos + hFwd * 8.0f - hUp * 0.15f;
+		qRight = hRight;
+		qUp = hUp;
+		qNormal = hFwd * -1.0f;
+		float aspect = (float)HudSwapchain.Height / (float)std::max(HudSwapchain.Width, 1);
+		quadW = 5.90f;
+		quadH = quadW * aspect;
+	}
+
+	float denom = dot(rayDir, qNormal);
+	if (denom >= -1e-4f)
+		return false;
+	float t = dot(quadCenter - rayOrig, qNormal) / denom;
+	if (t <= 0.05f || t >= 20.0f)
+		return false;
+	vec3 rel = (rayOrig + rayDir * t) - quadCenter;
+	float u = dot(rel, qRight) / std::max(quadW, 0.1f) + 0.5f;
+	float v = 0.5f - dot(rel, qUp) / std::max(quadH, 0.1f);
+	if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f)
+		return false;
+	outU = u;
+	outV = v;
+	return true;
+}
+
+void OpenXRSystem::HandleOverlayInput(Engine* engine, float lx, float ly, float rx, float ry, bool clickDown, bool recenterDown)
+{
+	if (recenterDown)
+		MenuPoseCaptured = false;
+
+	if (VrPaletteOpen)
+	{
+		float hitU = 0.5f, hitV = 0.5f;
+		if (IntersectQuadUV(hitU, hitV))
+		{
+			OverlayCursorX = hitU * (float)HudSwapchain.Width;
+			OverlayCursorY = hitV * (float)HudSwapchain.Height;
+		}
+		else
+		{
+			float cx = (std::abs(rx) + std::abs(ry) > std::abs(lx) + std::abs(ly)) ? rx : lx;
+			float cy = (std::abs(rx) + std::abs(ry) > std::abs(lx) + std::abs(ly)) ? -ry : -ly;
+			float mag = std::sqrt(cx * cx + cy * cy);
+			if (mag > 0.15f)
+			{
+				float scaled = (mag - 0.15f) / 0.85f;
+				scaled = scaled * scaled;
+				OverlayCursorX = clamp(OverlayCursorX + (cx / mag) * scaled * 14.0f, 0.0f, (float)HudSwapchain.Width);
+				OverlayCursorY = clamp(OverlayCursorY + (cy / mag) * scaled * 14.0f, 0.0f, (float)HudSwapchain.Height);
+			}
+		}
+	}
+
+	bool clicked = clickDown && !PrevOverlayClick;
+	PrevOverlayClick = clickDown;
+	if (!clicked || !engine)
+		return;
+
+	auto btns = VrKeyboardOpen
+		? BuildKeyboardButtons(VrKeyboardShift, VrPaletteOpen)
+		: BuildPaletteButtons(SnapTurnEnabled, HudOpacity);
+
+	float sx = (float)HudSwapchain.Width / 1280.0f;
+	float sy = (float)HudSwapchain.Height / 960.0f;
+	float designCursorX = OverlayCursorX / std::max(sx, 0.01f);
+	float designCursorY = OverlayCursorY / std::max(sy, 0.01f);
+
+	for (const auto& b : btns)
+	{
+		if (designCursorX >= b.x && designCursorX <= b.x + b.w &&
+			designCursorY >= b.y && designCursorY <= b.y + b.h)
+		{
+			PulseHaptics(true, 0.30f, 22000000LL);
+			switch (b.kind)
+			{
+			case VrActionKind::KeyTap:
+				ClosePalette(engine);
+				QueueKeyTap(b.keyCode);
+				break;
+			case VrActionKind::ToggleTurn:
+				SnapTurnEnabled = !SnapTurnEnabled;
+				break;
+			case VrActionKind::HudOpacityDown:
+				HudOpacity = clamp(HudOpacity - 0.10f, 0.15f, 1.00f);
+				break;
+			case VrActionKind::HudOpacityUp:
+				HudOpacity = clamp(HudOpacity + 0.10f, 0.15f, 1.00f);
+				break;
+			case VrActionKind::HudOpacityReset:
+				HudOpacity = 0.35f;
+				break;
+			case VrActionKind::Recenter:
+				MenuPoseCaptured = false;
+				break;
+			case VrActionKind::ToggleKeyboard:
+				VrKeyboardOpen = !VrKeyboardOpen;
+				break;
+			case VrActionKind::Close:
+				ClosePalette(engine);
+				break;
+			case VrActionKind::CharKey:
+				engine->OnWindowKeyChar(std::string(1, b.ch));
+				break;
+			case VrActionKind::ShiftKey:
+				VrKeyboardShift = !VrKeyboardShift;
+				break;
+			case VrActionKind::BackSpaceKey:
+				engine->OnWindowKeyDown(IK_Backspace);
+				engine->OnWindowKeyUp(IK_Backspace);
+				break;
+			case VrActionKind::EnterKey:
+				engine->OnWindowKeyDown(IK_Enter);
+				engine->OnWindowKeyUp(IK_Enter);
+				break;
+			case VrActionKind::SpaceKey:
+				engine->OnWindowKeyChar(" ");
+				break;
+			}
+			break;
+		}
+	}
+}
+
+void OpenXRSystem::DrawOverlay(RenderSubsystem* render, Engine* engine)
+{
+	if (!render || !engine || !engine->canvas)
+		return;
+
+	UFont* medFont = engine->canvas->MedFont();
+	UFont* smallFont = engine->canvas->SmallFont();
+	if (!medFont) medFont = smallFont;
+	if (!smallFont) smallFont = medFont;
+
+	const vec4 bgPanel(0.03f, 0.06f, 0.10f, 1.0f);
+	const vec4 borderCyan(0.18f, 0.85f, 0.90f, 1.0f);
+	const vec4 borderGold(1.00f, 0.88f, 0.25f, 1.0f);
+	const vec4 btnIdle(0.07f, 0.14f, 0.22f, 1.0f);
+	const vec4 btnAccent(0.11f, 0.22f, 0.30f, 1.0f);
+	const vec4 btnHover(0.14f, 0.44f, 0.54f, 1.0f);
+	const vec4 textMain(0.92f, 0.98f, 1.00f, 1.0f);
+	const vec4 textSub(0.60f, 0.82f, 0.88f, 1.0f);
+	const vec4 textHeader(0.25f, 0.92f, 0.96f, 1.0f);
+
+	const float sx = (float)HudSwapchain.Width / 1280.0f;
+	const float sy = (float)HudSwapchain.Height / 960.0f;
+	const float textScale = 1.80f * sy;
+	const float subScale = 1.65f * sy;
+
+	if (VrKeyboardOpen)
+	{
+		float py = 532.0f * sy, ph = 406.0f * sy;
+		DrawSolidRect(render, 36.0f * sx, py, 1208.0f * sx, ph, bgPanel);
+		DrawRectBorder(render, 36.0f * sx, py, 1208.0f * sx, ph, borderCyan);
+		DrawScaledText(render, smallFont, "VR KEYBOARD  -  [RT / A] Type   [Y] Hide", 58.0f * sx, py + 12.0f * sy, 1.80f * sy, textHeader, false);
+	}
+	else
+	{
+		DrawSolidRect(render, 36.0f * sx, 26.0f * sy, 1208.0f * sx, 892.0f * sy, bgPanel);
+		DrawRectBorder(render, 36.0f * sx, 26.0f * sy, 1208.0f * sx, 892.0f * sy, borderCyan);
+		DrawScaledText(render, medFont, "DEUS EX VR - CONTROL PALETTE", 58.0f * sx, 40.0f * sy, 1.95f * sy, textHeader, false);
+		DrawScaledText(render, smallFont, "[RT/A] Select  [B] Resume  [Menu] Main  [Y in UI] Keyboard", 58.0f * sx, 82.0f * sy, 1.60f * sy, textSub, false);
+		render->Draw2DLine(borderCyan, 0, vec3(52.0f * sx, 114.0f * sy, 1.0f), vec3(1228.0f * sx, 114.0f * sy, 1.0f));
+
+		DrawScaledText(render, smallFont, "AUGMENTATIONS (F3 - F12)", 58.0f * sx, 134.0f * sy, 1.75f * sy, textHeader, false);
+		DrawScaledText(render, smallFont, "BELT SLOTS (1 - 0)",       58.0f * sx, 288.0f * sy, 1.75f * sy, textHeader, false);
+		DrawScaledText(render, smallFont, "WEAPONS & ITEMS",          58.0f * sx, 438.0f * sy, 1.75f * sy, textHeader, false);
+		DrawScaledText(render, smallFont, "MOVEMENT & SCREENS",       58.0f * sx, 592.0f * sy, 1.75f * sy, textHeader, false);
+		DrawScaledText(render, smallFont, "SAVES & VR SETTINGS",      58.0f * sx, 746.0f * sy, 1.75f * sy, textHeader, false);
+	}
+
+	auto btns = VrKeyboardOpen
+		? BuildKeyboardButtons(VrKeyboardShift, VrPaletteOpen)
+		: BuildPaletteButtons(SnapTurnEnabled, HudOpacity);
+
+	float designCursorX = OverlayCursorX / std::max(sx, 0.01f);
+	float designCursorY = OverlayCursorY / std::max(sy, 0.01f);
+
+	for (const auto& b : btns)
+	{
+		bool hovered = (designCursorX >= b.x && designCursorX <= b.x + b.w &&
+			designCursorY >= b.y && designCursorY <= b.y + b.h);
+		float bx = b.x * sx, by = b.y * sy, bw = b.w * sx, bh = b.h * sy;
+		DrawSolidRect(render, bx, by, bw, bh, hovered ? btnHover : (b.accent ? btnAccent : btnIdle));
+		DrawRectBorder(render, bx, by, bw, bh, hovered ? borderGold : borderCyan);
+
+		float maxTextW = std::max(bw - 14.0f * sx, 20.0f);
+		if (b.sub.empty())
+		{
+			DrawScaledText(render, medFont, b.label, bx + bw * 0.5f, by + bh * 0.5f, textScale, textMain, true, maxTextW);
+		}
+		else
+		{
+			DrawScaledText(render, medFont, b.label, bx + bw * 0.5f, by + bh * 0.34f, textScale, textMain, true, maxTextW);
+			DrawScaledText(render, smallFont, b.sub, bx + bw * 0.5f, by + bh * 0.72f, subScale, hovered ? borderGold : textSub, true, maxTextW);
+		}
+	}
+
+	// Crisp crosshair cursor on the overlay
+	float cx = OverlayCursorX, cy = OverlayCursorY;
+	render->Draw2DLine(borderGold, 0, vec3(cx - 12.0f, cy, 1.0f), vec3(cx + 12.0f, cy, 1.0f));
+	render->Draw2DLine(borderGold, 0, vec3(cx, cy - 12.0f, 1.0f), vec3(cx, cy + 12.0f, 1.0f));
+	DrawRectBorder(render, cx - 5.0f, cy - 5.0f, 10.0f, 10.0f, textMain);
 }
 
 void OpenXRSystem::Shutdown()
