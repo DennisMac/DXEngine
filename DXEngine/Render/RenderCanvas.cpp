@@ -431,8 +431,9 @@ void RenderSubsystem::DrawActor(UActor* actor, bool ClearZ, bool hideAfter, cons
 		Coords handCoords;
 		Rotator handRot;
 		OpenXRSystem::PoseToUE1Coords(xr.GetRightAimPose(), VrBaseYawUE, handOffset, handCoords, handRot);
-		// Apply per-weapon VR alignment (yaw around hand Up, pitch around hand Right)
-		const float yawCorr = radians(align.YawDeg);
+		// Apply per-weapon VR alignment (mirror yaw & lateral offset in Left-Handed mode)
+		const float handSign = xr.IsLeftHanded() ? -1.0f : 1.0f;
+		const float yawCorr = radians(align.YawDeg * handSign);
 		const float cy = std::cos(yawCorr), sy = std::sin(yawCorr);
 		vec3 corrX = handCoords.XAxis * cy + handCoords.YAxis * sy;
 		vec3 corrY = -handCoords.XAxis * sy + handCoords.YAxis * cy;
@@ -446,10 +447,10 @@ void RenderSubsystem::DrawActor(UActor* actor, bool ClearZ, bool hideAfter, cons
 		handCoords.XAxis = normalize(pX);
 		handCoords.ZAxis = normalize(pZ);
 
-		// Place the 3D weapon grip directly at the tracked right Touch controller
+		// Place the 3D weapon grip directly at the tracked active Touch controller
 		actor->Location() = VrBaseCamLoc + handOffset
 			+ handCoords.XAxis * align.OffFwd
-			+ handCoords.YAxis * align.OffRight
+			+ handCoords.YAxis * (align.OffRight * handSign)
 			+ handCoords.ZAxis * align.OffUp;
 		vismesh.UseCustomRotation = true;
 		vismesh.CustomRotation = handCoords;

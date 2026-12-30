@@ -324,7 +324,7 @@ std::string FileResource::readAllText(const std::string& filename)
 				if (alphaMask)
 				{
 					float peak = max(max(src.r, src.g), src.b);
-					float hudOpacity = (VrParams.w > 0.01f) ? VrParams.w : 1.0f;
+					float hudOpacity = (VrParams.w > 0.0005f) ? VrParams.w : 1.0f;
 					outAlpha = (peak > 0.004f || src.a > 0.01f) ? hudOpacity : 0.0f;
 					outAlpha = max(outAlpha, VrParams.z);
 				}

@@ -83,8 +83,9 @@ public:
 	VkFormat GetSwapchainFormat() const { return SwapchainFormat; }
 
 	const XrView& GetEyeView(int eye) const { return Views[eye]; }
-	bool HasRightAimPose() const { return RightAimValid; }
-	const XrPosef& GetRightAimPose() const { return RightAimPose; }
+	bool HasRightAimPose() const { return LeftHandedMode ? LeftAimValid : RightAimValid; }
+	const XrPosef& GetRightAimPose() const { return LeftHandedMode ? LeftAimPose : RightAimPose; }
+	bool IsLeftHanded() const { return LeftHandedMode; }
 	bool IsGameplayActive() const { return InGameplay && BodyYawInitialized; }
 	int GetBodyYawUE() const { return VrBodyYawUE; }
 	bool HasLaserHit() const { return LastLaserValid; }
@@ -107,6 +108,10 @@ public:
 	bool IsOverlayOpen() const { return VrPaletteOpen || VrKeyboardOpen; }
 	bool IsWeaponPreviewActive() const { return (InGameplay || VrWeaponAlignOpen) && BodyYawInitialized; }
 	float GetHudOpacity() const { return HudOpacity; }
+	bool IsHudAutoHide() const { return HudAutoHide; }
+	float GetEffectiveHudOpacity(bool uiOrDialogOpen) const;
+	void NotifyHudActivity(float seconds = 4.0f);
+	float GetHeightOffsetUU() const { return SeatedHeightOffsetM * 52.5f; }
 	void SetActiveWeaponClass(const std::string& className);
 	VrWeaponAlign GetWeaponAlign(const std::string& className) const;
 	void DrawOverlay(RenderSubsystem* render, Engine* engine);
@@ -141,6 +146,7 @@ private:
 	bool PrevMoveBack = false;
 	bool PrevMoveLeft = false;
 	bool PrevMoveRight = false;
+	bool PrevWalkShiftDown = false;
 	bool PrevBeltUp = false;
 	bool PrevBeltDown = false;
 	bool PrevUiOpen = false;
@@ -203,11 +209,15 @@ private:
 	XrAction LeftThumbClickAction = XR_NULL_HANDLE;
 	XrAction RightThumbClickAction = XR_NULL_HANDLE;
 	XrAction MenuButtonAction = XR_NULL_HANDLE;
+	XrAction LeftAimPoseAction = XR_NULL_HANDLE;
 	XrAction RightAimPoseAction = XR_NULL_HANDLE;
 	XrAction LeftHapticAction = XR_NULL_HANDLE;
 	XrAction RightHapticAction = XR_NULL_HANDLE;
+	XrSpace LeftAimSpace = XR_NULL_HANDLE;
 	XrSpace RightAimSpace = XR_NULL_HANDLE;
 	int PrevPlayerHealth = -1;
+	XrPosef LeftAimPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+	bool LeftAimValid = false;
 	XrPosef RightAimPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
 	bool RightAimValid = false;
 	bool ActionsReady = false;
@@ -227,11 +237,21 @@ private:
 	bool VrKeyboardShift = false;
 	bool VrWeaponAlignOpen = false;
 	float HudOpacity = 0.35f;
+	bool HudAutoHide = false;
+	float HudRevealTimer = 0.0f;
+	int64_t LastFrameTimeNs = 0;
+	std::string PrevHudInHandName;
+	float SeatedHeightOffsetM = 0.0f;
+	bool LeftHandedMode = false;
+	bool SettingsLoaded = false;
+	std::string SettingsPath;
 	std::string ActiveWeaponClass;
 	std::string LastEquippedItemName;
 	std::map<std::string, VrWeaponAlign> WeaponAlignOverrides;
 	static VrWeaponAlign DefaultWeaponAlignFor(const std::string& className);
 	VrWeaponAlign& EditActiveWeaponAlign();
+	void LoadSettings(Engine* engine);
+	void SaveSettings(Engine* engine);
 	float OverlayCursorX = 640.0f;
 	float OverlayCursorY = 480.0f;
 	bool PrevOverlayClick = false;

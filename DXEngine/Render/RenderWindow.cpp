@@ -226,9 +226,16 @@ void RenderSubsystem::DrawWindow(UWindow* window, float offsetX, float offsetY)
 	if (!window->bIsVisible() || clip.clipWidth <= 0.0f || clip.clipHeight <= 0.0f)
 		return;
 #ifdef DXE_OPENXR
-	// Hide the head-locked 2D HUD crosshair in VR (aiming uses the 6DoF 3D weapon & laser sight)
-	if (OpenXRSystem::Get().IsActive() && window->IsA("Crosshair"))
-		return;
+	if (OpenXRSystem::Get().IsActive())
+	{
+		// Hide the head-locked 2D HUD crosshair in VR (aiming uses the 6DoF 3D weapon & laser sight)
+		if (window->IsA("Crosshair"))
+			return;
+		// Keep Auto-Hide HUD awake while InfoLink radio, received-item banners, or mission intro text are visible
+		if (window->IsA("HUDInfoLinkDisplay") || window->IsA("HUDReceivedDisplay") ||
+			window->IsA("HUDMissionStartTextDisplay") || window->IsA("ConWindowSpeech"))
+			OpenXRSystem::Get().NotifyHudActivity(1.5f);
+	}
 #endif
 
 	offsetX += window->UsedX;

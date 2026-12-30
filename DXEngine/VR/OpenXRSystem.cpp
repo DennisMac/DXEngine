@@ -9,6 +9,7 @@
 #include "Packages/Engine/Actors/Pawn/UPlayerPawn.h"
 #include "Packages/Engine/Actors/Inventory/UInventory.h"
 #include "Packages/DeusEx/UDeusExPlayer.h"
+#include "Package/PackageManager.h"
 #include "VM/ScriptCall.h"
 #include "Packages/Engine/Resources/Level/ULevel.h"
 #include "Collision/TopLevel/CollisionHit.h"
@@ -21,6 +22,8 @@
 #include <cmath>
 #include <cstring>
 #include <algorithm>
+#include <fstream>
+#include <sstream>
 
 #define XR_CHECK(call, msg) \
 	do { \
@@ -364,6 +367,7 @@ bool OpenXRSystem::CreateActions()
 		!makeAction("left_thumb_click", XR_ACTION_TYPE_BOOLEAN_INPUT, LeftThumbClickAction) ||
 		!makeAction("right_thumb_click", XR_ACTION_TYPE_BOOLEAN_INPUT, RightThumbClickAction) ||
 		!makeAction("menu_btn", XR_ACTION_TYPE_BOOLEAN_INPUT, MenuButtonAction) ||
+		!makeAction("left_aim_pose", XR_ACTION_TYPE_POSE_INPUT, LeftAimPoseAction) ||
 		!makeAction("right_aim_pose", XR_ACTION_TYPE_POSE_INPUT, RightAimPoseAction) ||
 		!makeAction("left_haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT, LeftHapticAction) ||
 		!makeAction("right_haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT, RightHapticAction))
@@ -392,6 +396,7 @@ bool OpenXRSystem::CreateActions()
 		{ LeftThumbClickAction, path("/user/hand/left/input/thumbstick/click") },
 		{ RightThumbClickAction,path("/user/hand/right/input/thumbstick/click") },
 		{ MenuButtonAction,     path("/user/hand/left/input/menu/click") },
+		{ LeftAimPoseAction,    path("/user/hand/left/input/aim/pose") },
 		{ RightAimPoseAction,   path("/user/hand/right/input/aim/pose") },
 		{ LeftHapticAction,     path("/user/hand/left/output/haptic") },
 		{ RightHapticAction,    path("/user/hand/right/output/haptic") },
@@ -413,6 +418,9 @@ bool OpenXRSystem::CreateActions()
 	aimSpaceInfo.poseInActionSpace.orientation = { 0.0f, 0.0f, 0.0f, 1.0f };
 	aimSpaceInfo.poseInActionSpace.position = { 0.0f, 0.0f, 0.0f };
 	XR_CHECK(xrCreateActionSpace(Session, &aimSpaceInfo, &RightAimSpace), "xrCreateActionSpace(right_aim_pose)");
+
+	aimSpaceInfo.action = LeftAimPoseAction;
+	XR_CHECK(xrCreateActionSpace(Session, &aimSpaceInfo, &LeftAimSpace), "xrCreateActionSpace(left_aim_pose)");
 
 	ActionsReady = true;
 	LogMessage("OpenXR: Oculus Touch controller actions attached");
@@ -537,6 +545,21 @@ void OpenXRSystem::PollActions(Engine* engine)
 			RightAimValid = false;
 		}
 	}
+	if (LeftAimSpace != XR_NULL_HANDLE && FrameState.predictedDisplayTime > 0)
+	{
+		XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
+		if (XR_SUCCEEDED(xrLocateSpace(LeftAimSpace, LocalSpace, FrameState.predictedDisplayTime, &loc)) &&
+			(loc.locationFlags & (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) ==
+			(XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT))
+		{
+			LeftAimPose = loc.pose;
+			LeftAimValid = true;
+		}
+		else
+		{
+			LeftAimValid = false;
+		}
+	}
 
 	// Direct Touch controller -> Engine input (zero SDL virtual joystick dependency,
 	// works immediately with stock Deus Ex User.ini in both UI menus and gameplay)
@@ -575,6 +598,7 @@ void OpenXRSystem::PollActions(Engine* engine)
 			sendKey(IK_S, false, PrevMoveBack);
 			sendKey(IK_A, false, PrevMoveLeft);
 			sendKey(IK_D, false, PrevMoveRight);
+			sendKey(IK_Shift, false, PrevWalkShiftDown);
 			CursorRemX = CursorRemY = SmoothTurnRem = 0.0f;
 		}
 		PrevUiOpen = uiOpen || VrPaletteOpen;
@@ -605,7 +629,8 @@ void OpenXRSystem::PollActions(Engine* engine)
 			}
 			else
 			{
-				bool clickDown = btnA || rTrigDown;
+				bool domTrig = LeftHandedMode ? lTrigDown : rTrigDown;
+				bool clickDown = btnA || domTrig;
 				bool recenterDown = rClick && !PrevRClickDown;
 				HandleOverlayInput(engine, lx, ly, rx, ry, clickDown, recenterDown);
 			}
@@ -674,7 +699,9 @@ void OpenXRSystem::PollActions(Engine* engine)
 
 			// If Virtual Keyboard is open and cursor is over the keyboard region (bottom ~45%),
 			// route trigger/A clicks to the keyboard instead of clicking the UI behind it
-			bool uiClick = btnA || rTrigDown;
+			bool domTrig = LeftHandedMode ? lTrigDown : rTrigDown;
+			bool offTrig = LeftHandedMode ? rTrigDown : lTrigDown;
+			bool uiClick = btnA || domTrig;
 			float kbTopPx = (530.0f / 960.0f) * (float)HudSwapchain.Height;
 			bool overKeyboard = VrKeyboardOpen && OverlayCursorY >= kbTopPx;
 			if (overKeyboard)
@@ -685,12 +712,12 @@ void OpenXRSystem::PollActions(Engine* engine)
 			else
 			{
 				PrevOverlayClick = uiClick;
-				// A or Right Trigger -> Left Click; X or Left Trigger -> Right Click
+				// A or Dominant Trigger -> Left Click; X or Off-hand Trigger -> Right Click
 				if (uiClick && !PrevADown)
-					PulseHaptics(true, 0.25f, 20000000LL);
+					PulseHaptics(!LeftHandedMode, 0.25f, 20000000LL);
 				sendMouse(IK_LeftMouse, uiClick, PrevADown);
 			}
-			sendMouse(IK_RightMouse, btnX || lTrigDown, PrevXDown);
+			sendMouse(IK_RightMouse, btnX || offTrig, PrevXDown);
 			// B -> Escape (back out of menus; also closes virtual keyboard)
 			if (btnB && !PrevBDown && VrKeyboardOpen)
 				VrKeyboardOpen = false;
@@ -735,6 +762,7 @@ void OpenXRSystem::PollActions(Engine* engine)
 			if (rClick && !PrevRClickDown)
 			{
 				SnapTurnEnabled = !SnapTurnEnabled;
+				SaveSettings(engine);
 				LogMessage(std::string("OpenXR: turning mode -> ") + (SnapTurnEnabled ? "Snap (30 deg)" : "Smooth"));
 			}
 			PrevRClickDown = rClick;
@@ -786,13 +814,13 @@ void OpenXRSystem::PollActions(Engine* engine)
 			LastLaserOnActor = false;
 			if (player && InGameplay)
 			{
-				if (RightAimValid)
+				if (HasRightAimPose())
 				{
 					vec3 handOffset(0.0f);
 					Coords handCoords;
 					Rotator handRot;
-					PoseToUE1Coords(RightAimPose, VrBodyYawUE, handOffset, handCoords, handRot);
-					vec3 eyePos = player->Location() + vec3(0.0f, 0.0f, player->EyeHeight());
+					PoseToUE1Coords(GetRightAimPose(), VrBodyYawUE, handOffset, handCoords, handRot);
+					vec3 eyePos = player->Location() + vec3(0.0f, 0.0f, player->EyeHeight() + GetHeightOffsetUU());
 					vec3 handStart = eyePos + handOffset;
 					vec3 handDir = handCoords.XAxis;
 					vec3 targetPoint = handStart + handDir * 2048.0f;
@@ -893,11 +921,17 @@ void OpenXRSystem::PollActions(Engine* engine)
 			sendKey(IK_D, pawnRight > 0.25f, PrevMoveRight);
 			sendKey(IK_A, pawnRight < -0.25f, PrevMoveLeft);
 
+			// Analog left-stick walk/run: partial tilt (< 65%) holds Shift (silent walk),
+			// full tilt (>= 65%) releases Shift (run)
+			float stickMag = std::sqrt(lx * lx + ly * ly);
+			bool analogWalk = (stickMag > 0.25f && stickMag < 0.65f);
+			sendKey(IK_Shift, analogWalk, PrevWalkShiftDown);
+
 			// Right Stick Up/Down -> Prev / Next belt item
 			bool beltUp = ry > 0.70f;
 			bool beltDown = ry < -0.70f;
-			if (beltUp && !PrevBeltUp) engine->OnWindowMouseWheel(zeroPos, IK_MouseWheelUp);
-			if (beltDown && !PrevBeltDown) engine->OnWindowMouseWheel(zeroPos, IK_MouseWheelDown);
+			if (beltUp && !PrevBeltUp) { engine->OnWindowMouseWheel(zeroPos, IK_MouseWheelUp); NotifyHudActivity(4.0f); }
+			if (beltDown && !PrevBeltDown) { engine->OnWindowMouseWheel(zeroPos, IK_MouseWheelDown); NotifyHudActivity(4.0f); }
 			PrevBeltUp = beltUp;
 			PrevBeltDown = beltDown;
 
@@ -925,14 +959,18 @@ void OpenXRSystem::PollActions(Engine* engine)
 			PrevLClickDown = lClick;
 			sendKey(IK_X, CrouchToggled, PrevCrouchKeyDown);
 
-			// Damage haptics on both hands whenever player health drops
+			// Damage haptics on both hands whenever player health drops; wake Auto-Hide HUD on any health change
 			if (player && InGameplay)
 			{
 				int hp = player->Health();
-				if (PrevPlayerHealth > 0 && hp < PrevPlayerHealth)
+				if (PrevPlayerHealth >= 0 && hp != PrevPlayerHealth)
 				{
-					PulseHaptics(false, 0.90f, 150000000LL);
-					PulseHaptics(true,  0.90f, 150000000LL);
+					NotifyHudActivity(4.0f);
+					if (hp < PrevPlayerHealth)
+					{
+						PulseHaptics(false, 0.90f, 150000000LL);
+						PulseHaptics(true,  0.90f, 150000000LL);
+					}
 				}
 				PrevPlayerHealth = hp;
 			}
@@ -942,21 +980,52 @@ void OpenXRSystem::PollActions(Engine* engine)
 			}
 
 			// Remember the exact weapon/tool currently in hand (by object name, GC-safe)
+			// and wake Auto-Hide HUD whenever a new item is selected or a Frob target is highlighted
 			UDeusExPlayer* dxPlayer = UObject::TryCast<UDeusExPlayer>(player);
-			if (dxPlayer && dxPlayer->inHand() && !dxPlayer->inHand()->bDeleteMe())
-				LastEquippedItemName = dxPlayer->inHand()->Name.ToString();
-
-			// Right Trigger -> Fire (Left Mouse)
-			// Right Grip -> Use/Interact/Pick Up (Right Mouse), or if hand is empty & not pointing
-			// at a frobbable target, re-equip the exact most recent weapon/tool we held
-			if (rTrigDown && !PrevRightTriggerDown)
-				PulseHaptics(true, 0.75f, 65000000LL);
-			sendMouse(IK_LeftMouse, rTrigDown, PrevRightTriggerDown);
-
-			bool rGripEquip = false;
-			if (rGripDown && !PrevRGripDown)
+			if (dxPlayer)
 			{
-				PulseHaptics(true, 0.35f, 30000000LL);
+				UInventory* curHand = dxPlayer->inHandPending() ? dxPlayer->inHandPending() : dxPlayer->inHand();
+				std::string curName = (curHand && !curHand->bDeleteMe()) ? curHand->Name.ToString() : std::string();
+				if (curName != PrevHudInHandName)
+				{
+					PrevHudInHandName = curName;
+					NotifyHudActivity(4.0f);
+				}
+				if (dxPlayer->inHand() && !dxPlayer->inHand()->bDeleteMe())
+					LastEquippedItemName = dxPlayer->inHand()->Name.ToString();
+				if (dxPlayer->FrobTarget())
+					NotifyHudActivity(0.8f);
+			}
+			if (HudAutoHide && engine->dxRootWindow)
+			{
+				for (UWindow* child = engine->dxRootWindow->firstChild(); child; child = child->nextSibling())
+				{
+					if (child->bIsVisible() && (child->IsA("ConWindowSpeech") || child->IsA("HUDInfoLinkDisplay") ||
+						child->IsA("HUDReceivedDisplay") || child->IsA("HUDMissionStartTextDisplay")))
+					{
+						NotifyHudActivity(1.5f);
+						break;
+					}
+				}
+			}
+
+			// Dominant Trigger -> Fire (Left Mouse)
+			// Dominant Grip -> Use/Interact/Pick Up (Right Mouse), or if hand is empty & not pointing
+			// at a frobbable target, re-equip the exact most recent weapon/tool we held
+			bool domRight = !LeftHandedMode;
+			bool fireTrig = LeftHandedMode ? lTrigDown : rTrigDown;
+			bool reloadTrig = LeftHandedMode ? rTrigDown : lTrigDown;
+			bool pickupGrip = LeftHandedMode ? lGripDown : rGripDown;
+			bool lightGrip = LeftHandedMode ? rGripDown : lGripDown;
+
+			if (fireTrig && !PrevRightTriggerDown)
+				PulseHaptics(domRight, 0.75f, 65000000LL);
+			sendMouse(IK_LeftMouse, fireTrig, PrevRightTriggerDown);
+
+			bool gripEquip = false;
+			if (pickupGrip && !PrevRGripDown)
+			{
+				PulseHaptics(domRight, 0.35f, 30000000LL);
 				if (dxPlayer && !dxPlayer->inHand() && !dxPlayer->inHandPending() &&
 					!dxPlayer->FrobTarget() && !LastLaserOnActor)
 				{
@@ -976,18 +1045,18 @@ void OpenXRSystem::PollActions(Engine* engine)
 						CallEvent(dxPlayer, "PutInHand", { ExpressionValue::ObjectValue(found) });
 					else
 						engine->OnWindowMouseWheel(zeroPos, IK_MouseWheelDown);
-					rGripEquip = true;
+					gripEquip = true;
 				}
 			}
-			if (rGripEquip)
-				PrevRGripDown = rGripDown;
+			if (gripEquip)
+				PrevRGripDown = pickupGrip;
 			else
-				sendMouse(IK_RightMouse, rGripDown, PrevRGripDown);
-			// Left Trigger -> ReloadWeapon (Semicolon in stock DefUser.ini), Left Grip -> F12 (Augmentation Light)
-			if (lTrigDown && !PrevLeftTriggerDown)
-				PulseHaptics(false, 0.30f, 25000000LL);
-			sendKey(IK_Semicolon, lTrigDown, PrevLeftTriggerDown);
-			sendKey(IK_F12, lGripDown, PrevLGripDown);
+				sendMouse(IK_RightMouse, pickupGrip, PrevRGripDown);
+			// Off-hand Trigger -> ReloadWeapon (Semicolon), Off-hand Grip -> F12 (Augmentation Light)
+			if (reloadTrig && !PrevLeftTriggerDown)
+				PulseHaptics(!domRight, 0.30f, 25000000LL);
+			sendKey(IK_Semicolon, reloadTrig, PrevLeftTriggerDown);
+			sendKey(IK_F12, lightGrip, PrevLGripDown);
 		}
 	}
 }
@@ -1000,6 +1069,21 @@ bool OpenXRSystem::BeginFrame(Engine* engine)
 
 	if (engine && SessionState == XR_SESSION_STATE_FOCUSED)
 		engine->GameWindowActive = true;
+
+	if (engine && !SettingsLoaded)
+		LoadSettings(engine);
+
+	// Tick Auto-Hide HUD reveal timer using OpenXR display clock
+	if (FrameState.predictedDisplayTime > 0)
+	{
+		if (LastFrameTimeNs > 0 && FrameState.predictedDisplayTime > LastFrameTimeNs)
+		{
+			float dt = clamp((float)((double)(FrameState.predictedDisplayTime - LastFrameTimeNs) * 1e-9), 0.0f, 0.1f);
+			if (HudRevealTimer > 0.0f)
+				HudRevealTimer = std::max(0.0f, HudRevealTimer - dt);
+		}
+		LastFrameTimeNs = FrameState.predictedDisplayTime;
+	}
 
 	FrameState = { XR_TYPE_FRAME_STATE };
 	XrFrameWaitInfo waitInfo = { XR_TYPE_FRAME_WAIT_INFO };
@@ -1276,9 +1360,13 @@ enum class VrActionKind
 {
 	KeyTap,
 	ToggleTurn,
+	ToggleLeftHanded,
 	HudOpacityDown,
 	HudOpacityUp,
 	HudOpacityReset,
+	HeightDown,
+	HeightUp,
+	HeightReset,
 	Recenter,
 	ToggleKeyboard,
 	ToggleWeaponAlign,
@@ -1312,7 +1400,63 @@ struct VrButton
 	bool accent = false;
 };
 
-static std::vector<VrButton> BuildPaletteButtons(bool snapTurn, float hudOpacity)
+struct AugSlotInfo
+{
+	std::string name;
+	bool active = false;
+	bool installed = false;
+};
+
+static std::array<AugSlotInfo, 10> ReadPlayerAugSlots(Engine* engine)
+{
+	std::array<AugSlotInfo, 10> slots;
+	for (int i = 0; i < 9; i++)
+		slots[i].name = "Aug " + std::to_string(i + 1);
+	slots[9].name = "Light";
+
+	if (!engine || !engine->viewport)
+		return slots;
+	UDeusExPlayer* dxp = UObject::TryCast<UDeusExPlayer>(engine->viewport->Actor());
+	if (!dxp)
+		return slots;
+
+	UObject* augMgr = dxp->Value<UObject*>(PropOffsets_DeusExPlayer.AugmentationSystem);
+	if (!augMgr)
+		return slots;
+
+	UObject* aug = augMgr->Value<UObject*>(PropOffsets_AugmentationManager.FirstAug);
+	int guard = 0;
+	while (aug && guard++ < 64)
+	{
+		bool hasIt = (bool)aug->BoolValue(PropOffsets_Augmentation.bHasIt);
+		int hk = aug->Value<int>(PropOffsets_Augmentation.HotKeyNum);
+		if (hasIt && hk >= 3 && hk <= 12)
+		{
+			int idx = hk - 3;
+			std::string nm = ScriptToUTF8(aug->Value<ScriptString>(PropOffsets_Augmentation.AugmentationName));
+			if (!nm.empty())
+			{
+				// Trim long suffix words like " Enhancement" so it fits crisply inside the tile
+				size_t pos = nm.find(" Enhancement");
+				if (pos != std::string::npos) nm = nm.substr(0, pos);
+				pos = nm.find(" Protection");
+				if (pos != std::string::npos) nm = nm.substr(0, pos);
+				pos = nm.find(" Resistance");
+				if (pos != std::string::npos) nm = nm.substr(0, pos);
+				pos = nm.find(" Defense");
+				if (pos != std::string::npos) nm = nm.substr(0, pos);
+				if (nm.size() > 11) nm = nm.substr(0, 11);
+				slots[idx].name = nm;
+			}
+			slots[idx].installed = true;
+			slots[idx].active = (bool)aug->BoolValue(PropOffsets_Augmentation.bIsActive);
+		}
+		aug = aug->Value<UObject*>(PropOffsets_Augmentation.Next);
+	}
+	return slots;
+}
+
+static std::vector<VrButton> BuildPaletteButtons(bool snapTurn, float hudOpacity, bool hudAutoHide, float heightOffsetM, bool leftHanded, Engine* engine)
 {
 	std::vector<VrButton> btns;
 	auto add = [&](float x, float y, float w, float h, const std::string& label, const std::string& sub, VrActionKind kind, int keyCode = 0, bool accent = false) {
@@ -1325,16 +1469,20 @@ static std::vector<VrButton> BuildPaletteButtons(bool snapTurn, float hudOpacity
 	};
 
 	// Header quick buttons (panel spans x=36..1244, y=26..934)
-	add(604, 42, 198, 56, "ALIGN GUN", "", VrActionKind::ToggleWeaponAlign, 0, false);
-	add(814, 42, 194, 56, "KEYBOARD", "", VrActionKind::ToggleKeyboard, 0, false);
-	add(1022, 42, 200, 56, "RESUME [B]", "", VrActionKind::Close, 0, true);
+	add(562, 42, 134, 56, leftHanded ? "HAND: L" : "HAND: R", "", VrActionKind::ToggleLeftHanded, 0, leftHanded);
+	add(706, 42, 162, 56, "ALIGN GUN", "", VrActionKind::ToggleWeaponAlign, 0, false);
+	add(878, 42, 158, 56, "KEYBOARD", "", VrActionKind::ToggleKeyboard, 0, false);
+	add(1046, 42, 176, 56, "RESUME [B]", "", VrActionKind::Close, 0, true);
 
-	// Row 1: AUGMENTATIONS (F3 - F12)
+	// Row 1: AUGMENTATIONS (F3 - F12) — live installed names & active state highlight!
 	const int augKeys[10] = { IK_F3, IK_F4, IK_F5, IK_F6, IK_F7, IK_F8, IK_F9, IK_F10, IK_F11, IK_F12 };
 	const char* augLabels[10] = { "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12" };
-	const char* augSubs[10]   = { "Aug 1", "Aug 2", "Aug 3", "Aug 4", "Aug 5", "Aug 6", "Aug 7", "Aug 8", "Aug 9", "Light" };
+	auto augSlots = ReadPlayerAugSlots(engine);
 	for (int i = 0; i < 10; i++)
-		add(58.0f + i * 117.4f, 172.0f, 107.0f, 88.0f, augLabels[i], augSubs[i], VrActionKind::KeyTap, augKeys[i]);
+	{
+		std::string topLbl = augSlots[i].active ? (std::string(augLabels[i]) + " ON") : std::string(augLabels[i]);
+		add(58.0f + i * 117.4f, 172.0f, 107.0f, 88.0f, topLbl, augSlots[i].name, VrActionKind::KeyTap, augKeys[i], augSlots[i].active);
+	}
 
 	// Row 2: BELT SLOTS (1 - 0)
 	const int beltKeys[10] = { IK_1, IK_2, IK_3, IK_4, IK_5, IK_6, IK_7, IK_8, IK_9, IK_0 };
@@ -1368,14 +1516,19 @@ static std::vector<VrButton> BuildPaletteButtons(bool snapTurn, float hudOpacity
 		add(58.0f + i * 195.8f, 630.0f, 185.0f, 88.0f, row4[i].label, row4[i].sub, VrActionKind::KeyTap, row4[i].key);
 
 	// Row 5: SAVES & VR SETTINGS
-	add(58.0f,  784.0f, 185.0f, 92.0f, "QUICK SAVE", "Num+", VrActionKind::KeyTap, IK_GreyPlus, true);
-	add(253.8f, 784.0f, 185.0f, 92.0f, "QUICK LOAD", "Num/", VrActionKind::KeyTap, IK_GreySlash, true);
-	add(449.6f, 784.0f, 224.0f, 92.0f, snapTurn ? "TURN: SNAP" : "TURN: SMOOTH", "Toggle", VrActionKind::ToggleTurn);
+	add(58.0f,  784.0f, 152.0f, 92.0f, "Q-SAVE", "Num+", VrActionKind::KeyTap, IK_GreyPlus, true);
+	add(218.0f, 784.0f, 152.0f, 92.0f, "Q-LOAD", "Num/", VrActionKind::KeyTap, IK_GreySlash, true);
+	add(378.0f, 784.0f, 180.0f, 92.0f, snapTurn ? "SNAP" : "SMOOTH", "Turn", VrActionKind::ToggleTurn);
 	int pct = (int)std::lround(hudOpacity * 100.0f);
-	add(684.6f, 784.0f, 90.0f,  92.0f, "HUD -", "", VrActionKind::HudOpacityDown);
-	add(784.6f, 784.0f, 144.0f, 92.0f, "HUD " + std::to_string(pct) + "%", "Reset 35%", VrActionKind::HudOpacityReset);
-	add(938.6f, 784.0f, 90.0f,  92.0f, "HUD +", "", VrActionKind::HudOpacityUp);
-	add(1038.6f, 784.0f, 183.4f, 92.0f, "RECENTER", "R3", VrActionKind::Recenter);
+	add(566.0f, 784.0f, 74.0f,  92.0f, "HUD-", "", VrActionKind::HudOpacityDown);
+	add(646.0f, 784.0f, 114.0f, 92.0f, (hudAutoHide ? "AUTO " : "HUD ") + std::to_string(pct) + "%", hudAutoHide ? "Auto-Hide" : "Always On", VrActionKind::HudOpacityReset, 0, hudAutoHide);
+	add(766.0f, 784.0f, 74.0f,  92.0f, "HUD+", "", VrActionKind::HudOpacityUp);
+	int htCm = (int)std::lround(heightOffsetM * 100.0f);
+	std::string htStr = (htCm >= 0 ? "+" : "") + std::to_string(htCm) + "cm";
+	add(852.0f, 784.0f, 74.0f,  92.0f, "HT-", "", VrActionKind::HeightDown);
+	add(932.0f, 784.0f, 128.0f, 92.0f, "HT " + htStr, "Reset", VrActionKind::HeightReset);
+	add(1066.0f, 784.0f, 74.0f, 92.0f, "HT+", "", VrActionKind::HeightUp);
+	add(1148.0f, 784.0f, 74.0f, 92.0f, "CTR", "R3", VrActionKind::Recenter);
 
 	return btns;
 }
@@ -1598,6 +1751,113 @@ OpenXRSystem::VrWeaponAlign& OpenXRSystem::EditActiveWeaponAlign()
 	return it->second;
 }
 
+void OpenXRSystem::NotifyHudActivity(float seconds)
+{
+	if (seconds > HudRevealTimer)
+		HudRevealTimer = seconds;
+}
+
+float OpenXRSystem::GetEffectiveHudOpacity(bool uiOrDialogOpen) const
+{
+	if (uiOrDialogOpen || IsOverlayOpen())
+		return 1.0f;
+	if (!HudAutoHide)
+		return HudOpacity;
+	if (HudRevealTimer <= 0.0f)
+		return 0.0f;
+	if (HudRevealTimer < 0.8f)
+		return HudOpacity * (HudRevealTimer / 0.8f);
+	return HudOpacity;
+}
+
+void OpenXRSystem::LoadSettings(Engine* engine)
+{
+	SettingsLoaded = true;
+	if (engine && engine->packages)
+	{
+		auto sysDir = engine->packages->GetSystemFolderPath();
+		if (!sysDir.empty())
+			SettingsPath = (sysDir / "vr-settings.ini").string();
+	}
+	if (SettingsPath.empty())
+		SettingsPath = "/sdcard/Games/DeusEx/System/vr-settings.ini";
+
+	std::ifstream in(SettingsPath);
+	if (!in.is_open())
+		return;
+
+	std::string line;
+	while (std::getline(in, line))
+	{
+		if (line.empty() || line[0] == '#' || line[0] == ';')
+			continue;
+		size_t eq = line.find('=');
+		if (eq == std::string::npos)
+			continue;
+		std::string k = line.substr(0, eq);
+		std::string v = line.substr(eq + 1);
+		try
+		{
+			if (k == "SnapTurn")
+				SnapTurnEnabled = (std::stoi(v) != 0);
+			else if (k == "HudOpacity")
+				HudOpacity = clamp(std::stof(v), 0.15f, 1.00f);
+			else if (k == "HudAutoHide")
+				HudAutoHide = (std::stoi(v) != 0);
+			else if (k == "HeightOffsetM")
+				SeatedHeightOffsetM = clamp(std::stof(v), -0.40f, 0.60f);
+			else if (k == "LeftHanded")
+				LeftHandedMode = (std::stoi(v) != 0);
+			else if (k.rfind("Weapon.", 0) == 0 && k.size() > 7)
+			{
+				std::string cls = k.substr(7);
+				VrWeaponAlign a;
+				char c1 = 0, c2 = 0, c3 = 0, c4 = 0;
+				std::istringstream ss(v);
+				if (ss >> a.YawDeg >> c1 >> a.PitchDeg >> c2 >> a.OffFwd >> c3 >> a.OffRight >> c4 >> a.OffUp)
+					WeaponAlignOverrides[cls] = a;
+			}
+		}
+		catch (...)
+		{
+		}
+	}
+	LogMessage("OpenXR: loaded VR settings from " + SettingsPath);
+}
+
+void OpenXRSystem::SaveSettings(Engine* engine)
+{
+	if (SettingsPath.empty())
+	{
+		if (engine && engine->packages)
+		{
+			auto sysDir = engine->packages->GetSystemFolderPath();
+			if (!sysDir.empty())
+				SettingsPath = (sysDir / "vr-settings.ini").string();
+		}
+		if (SettingsPath.empty())
+			SettingsPath = "/sdcard/Games/DeusEx/System/vr-settings.ini";
+	}
+
+	std::ofstream out(SettingsPath, std::ios::trunc);
+	if (!out.is_open())
+		return;
+
+	out << "# Deus Ex VR (Quest 3) user settings\n";
+	out << "SnapTurn=" << (SnapTurnEnabled ? 1 : 0) << "\n";
+	out << "HudOpacity=" << HudOpacity << "\n";
+	out << "HudAutoHide=" << (HudAutoHide ? 1 : 0) << "\n";
+	out << "HeightOffsetM=" << SeatedHeightOffsetM << "\n";
+	out << "LeftHanded=" << (LeftHandedMode ? 1 : 0) << "\n";
+	for (const auto& kv : WeaponAlignOverrides)
+	{
+		const auto& a = kv.second;
+		out << "Weapon." << kv.first << "="
+			<< a.YawDeg << "," << a.PitchDeg << ","
+			<< a.OffFwd << "," << a.OffRight << "," << a.OffUp << "\n";
+	}
+}
+
 void OpenXRSystem::OpenPalette(Engine* engine)
 {
 	VrPaletteOpen = true;
@@ -1634,15 +1894,16 @@ void OpenXRSystem::QueueKeyTap(int key)
 
 bool OpenXRSystem::IntersectQuadUV(float& outU, float& outV) const
 {
-	if (!RightAimValid)
+	if (!HasRightAimPose())
 		return false;
 
-	const auto& aq = RightAimPose.orientation;
+	const auto& aimPose = GetRightAimPose();
+	const auto& aq = aimPose.orientation;
 	vec3 rayDir(
 		-2.0f * (aq.x * aq.z + aq.w * aq.y),
 		-2.0f * (aq.y * aq.z - aq.w * aq.x),
 		-(1.0f - 2.0f * (aq.x * aq.x + aq.y * aq.y)));
-	vec3 rayOrig(RightAimPose.position.x, RightAimPose.position.y, RightAimPose.position.z);
+	vec3 rayOrig(aimPose.position.x, aimPose.position.y, aimPose.position.z);
 
 	vec3 quadCenter, qRight, qUp, qNormal;
 	float quadW, quadH;
@@ -1738,7 +1999,7 @@ void OpenXRSystem::HandleOverlayInput(Engine* engine, float lx, float ly, float 
 		? BuildKeyboardButtons(VrKeyboardShift, VrPaletteOpen)
 		: (VrWeaponAlignOpen
 			? BuildWeaponAlignButtons(activeAlign.YawDeg, activeAlign.PitchDeg, activeAlign.OffFwd, activeAlign.OffRight, activeAlign.OffUp)
-			: BuildPaletteButtons(SnapTurnEnabled, HudOpacity));
+			: BuildPaletteButtons(SnapTurnEnabled, HudOpacity, HudAutoHide, SeatedHeightOffsetM, LeftHandedMode, engine));
 
 	float sx = (float)HudSwapchain.Width / 1280.0f;
 	float sy = (float)HudSwapchain.Height / 960.0f;
@@ -1759,15 +2020,39 @@ void OpenXRSystem::HandleOverlayInput(Engine* engine, float lx, float ly, float 
 				break;
 			case VrActionKind::ToggleTurn:
 				SnapTurnEnabled = !SnapTurnEnabled;
+				SaveSettings(engine);
+				break;
+			case VrActionKind::ToggleLeftHanded:
+				LeftHandedMode = !LeftHandedMode;
+				SaveSettings(engine);
 				break;
 			case VrActionKind::HudOpacityDown:
 				HudOpacity = clamp(HudOpacity - 0.10f, 0.15f, 1.00f);
+				NotifyHudActivity(3.0f);
+				SaveSettings(engine);
 				break;
 			case VrActionKind::HudOpacityUp:
 				HudOpacity = clamp(HudOpacity + 0.10f, 0.15f, 1.00f);
+				NotifyHudActivity(3.0f);
+				SaveSettings(engine);
 				break;
 			case VrActionKind::HudOpacityReset:
-				HudOpacity = 0.35f;
+				HudAutoHide = !HudAutoHide;
+				if (HudAutoHide)
+					HudRevealTimer = 0.0f;
+				SaveSettings(engine);
+				break;
+			case VrActionKind::HeightDown:
+				SeatedHeightOffsetM = clamp(SeatedHeightOffsetM - 0.05f, -0.40f, 0.60f);
+				SaveSettings(engine);
+				break;
+			case VrActionKind::HeightUp:
+				SeatedHeightOffsetM = clamp(SeatedHeightOffsetM + 0.05f, -0.40f, 0.60f);
+				SaveSettings(engine);
+				break;
+			case VrActionKind::HeightReset:
+				SeatedHeightOffsetM = 0.0f;
+				SaveSettings(engine);
 				break;
 			case VrActionKind::Recenter:
 				MenuPoseCaptured = false;
@@ -1780,18 +2065,19 @@ void OpenXRSystem::HandleOverlayInput(Engine* engine, float lx, float ly, float 
 				VrWeaponAlignOpen = !VrWeaponAlignOpen;
 				if (VrWeaponAlignOpen) VrKeyboardOpen = false;
 				break;
-			case VrActionKind::WeaponYawDown:   EditActiveWeaponAlign().YawDeg   -= 1.0f; break;
-			case VrActionKind::WeaponYawUp:     EditActiveWeaponAlign().YawDeg   += 1.0f; break;
-			case VrActionKind::WeaponPitchDown: EditActiveWeaponAlign().PitchDeg -= 1.0f; break;
-			case VrActionKind::WeaponPitchUp:   EditActiveWeaponAlign().PitchDeg += 1.0f; break;
-			case VrActionKind::WeaponFwdDown:   EditActiveWeaponAlign().OffFwd   -= 0.5f; break;
-			case VrActionKind::WeaponFwdUp:     EditActiveWeaponAlign().OffFwd   += 0.5f; break;
-			case VrActionKind::WeaponRightDown: EditActiveWeaponAlign().OffRight -= 0.5f; break;
-			case VrActionKind::WeaponRightUp:   EditActiveWeaponAlign().OffRight += 0.5f; break;
-			case VrActionKind::WeaponUpDown:    EditActiveWeaponAlign().OffUp    -= 0.5f; break;
-			case VrActionKind::WeaponUpUp:      EditActiveWeaponAlign().OffUp    += 0.5f; break;
+			case VrActionKind::WeaponYawDown:   EditActiveWeaponAlign().YawDeg   -= 1.0f; SaveSettings(engine); break;
+			case VrActionKind::WeaponYawUp:     EditActiveWeaponAlign().YawDeg   += 1.0f; SaveSettings(engine); break;
+			case VrActionKind::WeaponPitchDown: EditActiveWeaponAlign().PitchDeg -= 1.0f; SaveSettings(engine); break;
+			case VrActionKind::WeaponPitchUp:   EditActiveWeaponAlign().PitchDeg += 1.0f; SaveSettings(engine); break;
+			case VrActionKind::WeaponFwdDown:   EditActiveWeaponAlign().OffFwd   -= 0.5f; SaveSettings(engine); break;
+			case VrActionKind::WeaponFwdUp:     EditActiveWeaponAlign().OffFwd   += 0.5f; SaveSettings(engine); break;
+			case VrActionKind::WeaponRightDown: EditActiveWeaponAlign().OffRight -= 0.5f; SaveSettings(engine); break;
+			case VrActionKind::WeaponRightUp:   EditActiveWeaponAlign().OffRight += 0.5f; SaveSettings(engine); break;
+			case VrActionKind::WeaponUpDown:    EditActiveWeaponAlign().OffUp    -= 0.5f; SaveSettings(engine); break;
+			case VrActionKind::WeaponUpUp:      EditActiveWeaponAlign().OffUp    += 0.5f; SaveSettings(engine); break;
 			case VrActionKind::WeaponAlignReset:
 				WeaponAlignOverrides.erase(ActiveWeaponClass);
+				SaveSettings(engine);
 				break;
 			case VrActionKind::Close:
 				ClosePalette(engine);
@@ -1884,7 +2170,7 @@ void OpenXRSystem::DrawOverlay(RenderSubsystem* render, Engine* engine)
 		? BuildKeyboardButtons(VrKeyboardShift, VrPaletteOpen)
 		: (VrWeaponAlignOpen
 			? BuildWeaponAlignButtons(activeAlign.YawDeg, activeAlign.PitchDeg, activeAlign.OffFwd, activeAlign.OffRight, activeAlign.OffUp)
-			: BuildPaletteButtons(SnapTurnEnabled, HudOpacity));
+			: BuildPaletteButtons(SnapTurnEnabled, HudOpacity, HudAutoHide, SeatedHeightOffsetM, LeftHandedMode, engine));
 
 	float designCursorX = OverlayCursorX / std::max(sx, 0.01f);
 	float designCursorY = OverlayCursorY / std::max(sy, 0.01f);
@@ -1925,6 +2211,7 @@ void OpenXRSystem::Shutdown()
 	DestroySwapchain(CachedVkDevice, EyeSwapchains[1]);
 	DestroySwapchain(CachedVkDevice, HudSwapchain);
 
+	if (LeftAimSpace != XR_NULL_HANDLE) { xrDestroySpace(LeftAimSpace); LeftAimSpace = XR_NULL_HANDLE; }
 	if (RightAimSpace != XR_NULL_HANDLE) { xrDestroySpace(RightAimSpace); RightAimSpace = XR_NULL_HANDLE; }
 	if (ActionSet != XR_NULL_HANDLE) { xrDestroyActionSet(ActionSet); ActionSet = XR_NULL_HANDLE; }
 	if (LocalSpace != XR_NULL_HANDLE) { xrDestroySpace(LocalSpace); LocalSpace = XR_NULL_HANDLE; }

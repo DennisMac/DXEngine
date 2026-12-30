@@ -1,6 +1,9 @@
 
 #include "Precomp.h"
 #include "UTextLogWindow.h"
+#ifdef DXE_OPENXR
+#include "VR/OpenXRSystem.h"
+#endif
 #include "Packages/Extension/Windows/UGC.h"
 #include "Packages/Engine/Resources/UFont.h"
 #include "Packages/Engine/Resources/Textures/UTexture.h"
@@ -16,6 +19,10 @@
 // the frame has gone (AddLog 0x100476a0), which the next tick takes back.
 void UTextLogWindow::AddLog(const std::string& NewText, const Color& linecol)
 {
+#ifdef DXE_OPENXR
+	if (!NewText.empty())
+		OpenXRSystem::Get().NotifyHudActivity(4.5f);
+#endif
 	LogEntry entry;
 	entry.text = NewText;
 	entry.color = linecol;

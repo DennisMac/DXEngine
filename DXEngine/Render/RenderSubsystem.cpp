@@ -133,6 +133,8 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 
 			// Save the engine's base camera pose before applying per-eye 6DoF VR offsets
 			vec3 baseCamLoc = engine->CameraLocation;
+			if (xr.IsWeaponPreviewActive())
+				baseCamLoc.z += xr.GetHeightOffsetUU();
 			Rotator baseCamRot = engine->CameraRotation;
 
 			if (worldVisible)
@@ -204,12 +206,15 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 			engine->CameraLocation = baseCamLoc;
 			engine->CameraRotation = baseCamRot;
 
-			// 2D HUD / Menu / Conversation quad layer (rendered at crisp 2x-scaled 1280x960 4:3
+			// 2D HUD / Menu / Conversation quad layer (rendered at crisp 2x-scaled 4:3
 			// inside the existing eye SceneTextures with zero target recreation!)
+			bool uiOrDialogOpen = engine->dxRootWindow &&
+				(engine->dxRootWindow->IsKeyboardGrabbed() || engine->dxRootWindow->RenderViewportSet);
+			float hudOpacity = xr.GetEffectiveHudOpacity(uiOrDialogOpen);
 			VkImage hudImg = VK_NULL_HANDLE;
 			VkFramebuffer hudFB = VK_NULL_HANDLE;
 			int acqHudW = 0, acqHudH = 0;
-			if (xr.AcquireHud(hudImg, hudFB, acqHudW, acqHudH))
+			if ((!worldVisible || hudOpacity > 0.015f) && xr.AcquireHud(hudImg, hudFB, acqHudW, acqHudH))
 			{
 				int eyeW = xr.GetEyeWidth();
 				int eyeH = xr.GetEyeHeight();
@@ -275,11 +280,10 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 				if (xr.IsOverlayOpen())
 					xr.DrawOverlay(this, engine);
 
+				// Re-evaluate opacity after PostRenderFlash in case an InfoLink/banner woke the HUD
+				hudOpacity = xr.GetEffectiveHudOpacity(uiOrDialogOpen);
 				float uvScaleX = (float)acqHudW / (float)std::max(eyeW, 1);
 				float uvScaleY = (float)acqHudH / (float)std::max(eyeH, 1);
-				bool uiOrDialogOpen = engine->dxRootWindow &&
-					(engine->dxRootWindow->IsKeyboardGrabbed() || engine->dxRootWindow->RenderViewportSet);
-				float hudOpacity = (uiOrDialogOpen || xr.IsOverlayOpen()) ? 1.0f : xr.GetHudOpacity();
 				vkDev->PresentToOpenXR(hudImg, hudFB, acqHudW, acqHudH, worldVisible, uvScaleX, uvScaleY, 0.0f, hudOpacity);
 				FrameInProgress = false;
 
