@@ -7,6 +7,9 @@
 #include "Packages/Engine/UCanvas.h"
 #include "Packages/Engine/Resources/UFont.h"
 #include "Packages/Engine/Actors/Pawn/UPlayerPawn.h"
+#include "Packages/Engine/Actors/Inventory/UInventory.h"
+#include "Packages/DeusEx/UDeusExPlayer.h"
+#include "VM/ScriptCall.h"
 #include "Packages/Engine/Resources/Level/ULevel.h"
 #include "Collision/TopLevel/CollisionHit.h"
 #include "Packages/Extension/Windows/TabGroup/URootWindow.h"
@@ -913,8 +916,15 @@ void OpenXRSystem::PollActions(Engine* engine)
 			PrevXDown = btnX;
 			if (btnY && !PrevYDown) QueueKeyTap(IK_G);
 			PrevYDown = btnY;
-			// Left Stick Click (L3) -> X (Duck / Crouch in stock DefUser.ini)
-			sendKey(IK_X, lClick, PrevLClickDown);
+			// Left Stick Click (L3) -> Toggle Crouch (holds/releases X in stock DefUser.ini)
+			if (lClick && !PrevLClickDown)
+			{
+				CrouchToggled = !CrouchToggled;
+				PulseHaptics(false, 0.20f, 18000000LL);
+			}
+			PrevLClickDown = lClick;
+			sendKey(IK_X, CrouchToggled, PrevCrouchKeyDown);
+
 			// Damage haptics on both hands whenever player health drops
 			if (player && InGameplay)
 			{
@@ -931,15 +941,52 @@ void OpenXRSystem::PollActions(Engine* engine)
 				PrevPlayerHealth = -1;
 			}
 
-			// Right Trigger -> Fire (Left Mouse), Left Trigger -> Use/Interact (Right Mouse)
+			// Remember the exact weapon/tool currently in hand (by object name, GC-safe)
+			UDeusExPlayer* dxPlayer = UObject::TryCast<UDeusExPlayer>(player);
+			if (dxPlayer && dxPlayer->inHand() && !dxPlayer->inHand()->bDeleteMe())
+				LastEquippedItemName = dxPlayer->inHand()->Name.ToString();
+
+			// Right Trigger -> Fire (Left Mouse)
+			// Right Grip -> Use/Interact/Pick Up (Right Mouse), or if hand is empty & not pointing
+			// at a frobbable target, re-equip the exact most recent weapon/tool we held
 			if (rTrigDown && !PrevRightTriggerDown)
 				PulseHaptics(true, 0.75f, 65000000LL);
-			if (lTrigDown && !PrevLeftTriggerDown)
-				PulseHaptics(false, 0.35f, 30000000LL);
 			sendMouse(IK_LeftMouse, rTrigDown, PrevRightTriggerDown);
-			sendMouse(IK_RightMouse, lTrigDown, PrevLeftTriggerDown);
-			// Right Grip -> Semicolon (ReloadWeapon in stock DefUser.ini), Left Grip -> F12 (Augmentation Light / Flashlight)
-			sendKey(IK_Semicolon, rGripDown, PrevRGripDown);
+
+			bool rGripEquip = false;
+			if (rGripDown && !PrevRGripDown)
+			{
+				PulseHaptics(true, 0.35f, 30000000LL);
+				if (dxPlayer && !dxPlayer->inHand() && !dxPlayer->inHandPending() &&
+					!dxPlayer->FrobTarget() && !LastLaserOnActor)
+				{
+					UInventory* found = nullptr;
+					if (!LastEquippedItemName.empty())
+					{
+						for (UInventory* inv = dxPlayer->Inventory(); inv; inv = inv->Inventory())
+						{
+							if (!inv->bDeleteMe() && inv->Name.ToString() == LastEquippedItemName)
+							{
+								found = inv;
+								break;
+							}
+						}
+					}
+					if (found)
+						CallEvent(dxPlayer, "PutInHand", { ExpressionValue::ObjectValue(found) });
+					else
+						engine->OnWindowMouseWheel(zeroPos, IK_MouseWheelDown);
+					rGripEquip = true;
+				}
+			}
+			if (rGripEquip)
+				PrevRGripDown = rGripDown;
+			else
+				sendMouse(IK_RightMouse, rGripDown, PrevRGripDown);
+			// Left Trigger -> ReloadWeapon (Semicolon in stock DefUser.ini), Left Grip -> F12 (Augmentation Light)
+			if (lTrigDown && !PrevLeftTriggerDown)
+				PulseHaptics(false, 0.30f, 25000000LL);
+			sendKey(IK_Semicolon, lTrigDown, PrevLeftTriggerDown);
 			sendKey(IK_F12, lGripDown, PrevLGripDown);
 		}
 	}
@@ -1234,6 +1281,18 @@ enum class VrActionKind
 	HudOpacityReset,
 	Recenter,
 	ToggleKeyboard,
+	ToggleWeaponAlign,
+	WeaponYawDown,
+	WeaponYawUp,
+	WeaponPitchDown,
+	WeaponPitchUp,
+	WeaponFwdDown,
+	WeaponFwdUp,
+	WeaponRightDown,
+	WeaponRightUp,
+	WeaponUpDown,
+	WeaponUpUp,
+	WeaponAlignReset,
 	Close,
 	CharKey,
 	ShiftKey,
@@ -1266,7 +1325,8 @@ static std::vector<VrButton> BuildPaletteButtons(bool snapTurn, float hudOpacity
 	};
 
 	// Header quick buttons (panel spans x=36..1244, y=26..934)
-	add(810, 42, 198, 56, "KEYBOARD", "", VrActionKind::ToggleKeyboard, 0, false);
+	add(604, 42, 198, 56, "ALIGN GUN", "", VrActionKind::ToggleWeaponAlign, 0, false);
+	add(814, 42, 194, 56, "KEYBOARD", "", VrActionKind::ToggleKeyboard, 0, false);
 	add(1022, 42, 200, 56, "RESUME [B]", "", VrActionKind::Close, 0, true);
 
 	// Row 1: AUGMENTATIONS (F3 - F12)
@@ -1388,6 +1448,49 @@ static std::vector<VrButton> BuildKeyboardButtons(bool shift, bool inPalette)
 	return btns;
 }
 
+static std::string FmtVal(float v)
+{
+	char buf[32];
+	std::snprintf(buf, sizeof(buf), "%+.1f", v);
+	return std::string(buf);
+}
+
+static std::vector<VrButton> BuildWeaponAlignButtons(float yawDeg, float pitchDeg, float offFwd, float offRight, float offUp)
+{
+	// Compact upper panel (y=24..280) leaving the lower 70% of the view completely open
+	// so you can hold up the pistol + laser sight right in front of you while tuning!
+	std::vector<VrButton> btns;
+	auto add = [&](float x, float y, float w, float h, const std::string& label, const std::string& sub, VrActionKind kind, bool accent = false) {
+		VrButton b;
+		b.x = x; b.y = y; b.w = w; b.h = h;
+		b.label = label; b.sub = sub;
+		b.kind = kind; b.accent = accent;
+		btns.push_back(std::move(b));
+	};
+
+	// Header buttons
+	add(740, 38, 146, 52, "RESET", "", VrActionKind::WeaponAlignReset, false);
+	add(898, 38, 152, 52, "PALETTE", "", VrActionKind::ToggleWeaponAlign, false);
+	add(1062, 38, 160, 52, "DONE [B]", "", VrActionKind::Close, true);
+
+	// 5 compact columns across (x=54..1226)
+	struct AxisDef { const char* name; const char* unit; float val; VrActionKind dn; VrActionKind up; };
+	const AxisDef axes[5] = {
+		{ "YAW (L/R)",  "deg", yawDeg,   VrActionKind::WeaponYawDown,   VrActionKind::WeaponYawUp },
+		{ "PITCH",      "deg", pitchDeg, VrActionKind::WeaponPitchDown, VrActionKind::WeaponPitchUp },
+		{ "FWD / BACK", "UU",  offFwd,   VrActionKind::WeaponFwdDown,   VrActionKind::WeaponFwdUp },
+		{ "LEFT / RGT", "UU",  offRight, VrActionKind::WeaponRightDown, VrActionKind::WeaponRightUp },
+		{ "UP / DOWN",  "UU",  offUp,    VrActionKind::WeaponUpDown,    VrActionKind::WeaponUpUp },
+	};
+	for (int i = 0; i < 5; i++)
+	{
+		float x = 54.0f + i * 236.0f;
+		add(x,          182.0f, 96.0f,  72.0f, "-", axes[i].name, axes[i].dn, false);
+		add(x + 104.0f, 182.0f, 122.0f, 72.0f, "+", FmtVal(axes[i].val) + " " + axes[i].unit, axes[i].up, true);
+	}
+	return btns;
+}
+
 static void DrawSolidRect(RenderSubsystem* render, float x, float y, float w, float h, const vec4& color)
 {
 	static UnrealMipmap whiteMip;
@@ -1461,10 +1564,45 @@ static void DrawScaledText(RenderSubsystem* render, UFont* font, const std::stri
 }
 } // namespace
 
+OpenXRSystem::VrWeaponAlign OpenXRSystem::DefaultWeaponAlignFor(const std::string& className)
+{
+	// Per-weapon calibrated VR alignments (YawDeg, PitchDeg, OffFwd, OffRight, OffUp)
+	if (className == "WeaponRifle")
+		return { 4.0f, -2.0f, 0.5f, -9.0f, -25.5f };
+	// Calibrated Pistol / default alignment
+	return { 5.0f, -5.0f, 1.0f, 1.5f, -6.5f };
+}
+
+void OpenXRSystem::SetActiveWeaponClass(const std::string& className)
+{
+	if (!className.empty())
+		ActiveWeaponClass = className;
+}
+
+OpenXRSystem::VrWeaponAlign OpenXRSystem::GetWeaponAlign(const std::string& className) const
+{
+	auto it = WeaponAlignOverrides.find(className);
+	if (it != WeaponAlignOverrides.end())
+		return it->second;
+	return DefaultWeaponAlignFor(className);
+}
+
+OpenXRSystem::VrWeaponAlign& OpenXRSystem::EditActiveWeaponAlign()
+{
+	auto it = WeaponAlignOverrides.find(ActiveWeaponClass);
+	if (it == WeaponAlignOverrides.end())
+	{
+		auto res = WeaponAlignOverrides.emplace(ActiveWeaponClass, DefaultWeaponAlignFor(ActiveWeaponClass));
+		return res.first->second;
+	}
+	return it->second;
+}
+
 void OpenXRSystem::OpenPalette(Engine* engine)
 {
 	VrPaletteOpen = true;
 	VrKeyboardOpen = false;
+	VrWeaponAlignOpen = false;
 	MenuPoseCaptured = false; // anchor fresh in front of user
 	OverlayCursorX = HudSwapchain.Width * 0.5f;
 	OverlayCursorY = HudSwapchain.Height * 0.5f;
@@ -1480,6 +1618,7 @@ void OpenXRSystem::ClosePalette(Engine* engine)
 {
 	VrPaletteOpen = false;
 	VrKeyboardOpen = false;
+	VrWeaponAlignOpen = false;
 	if (engine && VrPalettePausedGame)
 	{
 		engine->SetPause(false);
@@ -1594,9 +1733,12 @@ void OpenXRSystem::HandleOverlayInput(Engine* engine, float lx, float ly, float 
 	if (!clicked || !engine)
 		return;
 
+	auto activeAlign = GetWeaponAlign(ActiveWeaponClass);
 	auto btns = VrKeyboardOpen
 		? BuildKeyboardButtons(VrKeyboardShift, VrPaletteOpen)
-		: BuildPaletteButtons(SnapTurnEnabled, HudOpacity);
+		: (VrWeaponAlignOpen
+			? BuildWeaponAlignButtons(activeAlign.YawDeg, activeAlign.PitchDeg, activeAlign.OffFwd, activeAlign.OffRight, activeAlign.OffUp)
+			: BuildPaletteButtons(SnapTurnEnabled, HudOpacity));
 
 	float sx = (float)HudSwapchain.Width / 1280.0f;
 	float sy = (float)HudSwapchain.Height / 960.0f;
@@ -1632,6 +1774,24 @@ void OpenXRSystem::HandleOverlayInput(Engine* engine, float lx, float ly, float 
 				break;
 			case VrActionKind::ToggleKeyboard:
 				VrKeyboardOpen = !VrKeyboardOpen;
+				if (VrKeyboardOpen) VrWeaponAlignOpen = false;
+				break;
+			case VrActionKind::ToggleWeaponAlign:
+				VrWeaponAlignOpen = !VrWeaponAlignOpen;
+				if (VrWeaponAlignOpen) VrKeyboardOpen = false;
+				break;
+			case VrActionKind::WeaponYawDown:   EditActiveWeaponAlign().YawDeg   -= 1.0f; break;
+			case VrActionKind::WeaponYawUp:     EditActiveWeaponAlign().YawDeg   += 1.0f; break;
+			case VrActionKind::WeaponPitchDown: EditActiveWeaponAlign().PitchDeg -= 1.0f; break;
+			case VrActionKind::WeaponPitchUp:   EditActiveWeaponAlign().PitchDeg += 1.0f; break;
+			case VrActionKind::WeaponFwdDown:   EditActiveWeaponAlign().OffFwd   -= 0.5f; break;
+			case VrActionKind::WeaponFwdUp:     EditActiveWeaponAlign().OffFwd   += 0.5f; break;
+			case VrActionKind::WeaponRightDown: EditActiveWeaponAlign().OffRight -= 0.5f; break;
+			case VrActionKind::WeaponRightUp:   EditActiveWeaponAlign().OffRight += 0.5f; break;
+			case VrActionKind::WeaponUpDown:    EditActiveWeaponAlign().OffUp    -= 0.5f; break;
+			case VrActionKind::WeaponUpUp:      EditActiveWeaponAlign().OffUp    += 0.5f; break;
+			case VrActionKind::WeaponAlignReset:
+				WeaponAlignOverrides.erase(ActiveWeaponClass);
 				break;
 			case VrActionKind::Close:
 				ClosePalette(engine);
@@ -1691,6 +1851,19 @@ void OpenXRSystem::DrawOverlay(RenderSubsystem* render, Engine* engine)
 		DrawRectBorder(render, 36.0f * sx, py, 1208.0f * sx, ph, borderCyan);
 		DrawScaledText(render, smallFont, "VR KEYBOARD  -  [RT / A] Type   [Y] Hide", 58.0f * sx, py + 12.0f * sy, 1.80f * sy, textHeader, false);
 	}
+	else if (VrWeaponAlignOpen)
+	{
+		auto curAlign = GetWeaponAlign(ActiveWeaponClass);
+		DrawSolidRect(render, 36.0f * sx, 24.0f * sy, 1208.0f * sx, 256.0f * sy, bgPanel);
+		DrawRectBorder(render, 36.0f * sx, 24.0f * sy, 1208.0f * sx, 256.0f * sy, borderCyan);
+		std::string title = "ALIGN: " + (ActiveWeaponClass.empty() ? std::string("Default") : ActiveWeaponClass);
+		DrawScaledText(render, medFont, title, 58.0f * sx, 38.0f * sy, 1.90f * sy, textHeader, false);
+		std::string readout = "YAW " + FmtVal(curAlign.YawDeg) + "  PITCH " + FmtVal(curAlign.PitchDeg) +
+			"  FWD " + FmtVal(curAlign.OffFwd) + "  RGT " + FmtVal(curAlign.OffRight) + "  UP " + FmtVal(curAlign.OffUp);
+		DrawScaledText(render, smallFont, readout, 58.0f * sx, 114.0f * sy, 1.95f * sy, borderGold, false);
+		DrawScaledText(render, smallFont, "Hold weapon below panel to compare with cyan laser beam", 58.0f * sx, 148.0f * sy, 1.55f * sy, textSub, false);
+		render->Draw2DLine(borderCyan, 0, vec3(52.0f * sx, 102.0f * sy, 1.0f), vec3(1228.0f * sx, 102.0f * sy, 1.0f));
+	}
 	else
 	{
 		DrawSolidRect(render, 36.0f * sx, 26.0f * sy, 1208.0f * sx, 892.0f * sy, bgPanel);
@@ -1706,9 +1879,12 @@ void OpenXRSystem::DrawOverlay(RenderSubsystem* render, Engine* engine)
 		DrawScaledText(render, smallFont, "SAVES & VR SETTINGS",      58.0f * sx, 746.0f * sy, 1.75f * sy, textHeader, false);
 	}
 
+	auto activeAlign = GetWeaponAlign(ActiveWeaponClass);
 	auto btns = VrKeyboardOpen
 		? BuildKeyboardButtons(VrKeyboardShift, VrPaletteOpen)
-		: BuildPaletteButtons(SnapTurnEnabled, HudOpacity);
+		: (VrWeaponAlignOpen
+			? BuildWeaponAlignButtons(activeAlign.YawDeg, activeAlign.PitchDeg, activeAlign.OffFwd, activeAlign.OffRight, activeAlign.OffUp)
+			: BuildPaletteButtons(SnapTurnEnabled, HudOpacity));
 
 	float designCursorX = OverlayCursorX / std::max(sx, 0.01f);
 	float designCursorY = OverlayCursorY / std::max(sy, 0.01f);

@@ -802,10 +802,34 @@ void VulkanRenderDevice::DrawTile(SceneNode* Frame, TextureInfo& Info, float X, 
 		uint32_t* iptr = alloc.iptr;
 		uint32_t vpos = alloc.vpos;
 
-		vptr[0] = { 0, vec3(RFX2 * Z * (X - Frame->FX2),      RFY2 * Z * (Y - Frame->FY2),      Z), vec2(u0, v0), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec4(r, g, b, a), textureBinds };
-		vptr[1] = { 0, vec3(RFX2 * Z * (X + XL - Frame->FX2), RFY2 * Z * (Y - Frame->FY2),      Z), vec2(u1, v0), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec4(r, g, b, a), textureBinds };
-		vptr[2] = { 0, vec3(RFX2 * Z * (X + XL - Frame->FX2), RFY2 * Z * (Y + YL - Frame->FY2), Z), vec2(u1, v1), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec4(r, g, b, a), textureBinds };
-		vptr[3] = { 0, vec3(RFX2 * Z * (X - Frame->FX2),      RFY2 * Z * (Y + YL - Frame->FY2), Z), vec2(u0, v1), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec4(r, g, b, a), textureBinds };
+		float x0, x1, y0, y1;
+		if (OpenXRFovEnabled)
+		{
+			// Exact inverse of the asymmetric OpenXR frustum so 3D-pass tiles (coronas, etc.)
+			// land on the exact projected light pixel in both eyes with zero stereo offset!
+			float tanL = std::tan(OpenXRFovLeft);
+			float tanR = std::tan(OpenXRFovRight);
+			float tanU = std::tan(OpenXRFovUp);
+			float tanD = std::tan(OpenXRFovDown);
+			float invFX = 1.0f / std::max(Frame->FX, 1.0f);
+			float invFY = 1.0f / std::max(Frame->FY, 1.0f);
+			x0 = Z * (tanL + (X * invFX) * (tanR - tanL));
+			x1 = Z * (tanL + ((X + XL) * invFX) * (tanR - tanL));
+			y0 = Z * (-tanU + (Y * invFY) * (tanU - tanD));
+			y1 = Z * (-tanU + ((Y + YL) * invFY) * (tanU - tanD));
+		}
+		else
+		{
+			x0 = RFX2 * Z * (X - Frame->FX2);
+			x1 = RFX2 * Z * (X + XL - Frame->FX2);
+			y0 = RFY2 * Z * (Y - Frame->FY2);
+			y1 = RFY2 * Z * (Y + YL - Frame->FY2);
+		}
+
+		vptr[0] = { 0, vec3(x0, y0, Z), vec2(u0, v0), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec4(r, g, b, a), textureBinds };
+		vptr[1] = { 0, vec3(x1, y0, Z), vec2(u1, v0), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec4(r, g, b, a), textureBinds };
+		vptr[2] = { 0, vec3(x1, y1, Z), vec2(u1, v1), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec4(r, g, b, a), textureBinds };
+		vptr[3] = { 0, vec3(x0, y1, Z), vec2(u0, v1), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec2(0.0f, 0.0f), vec4(r, g, b, a), textureBinds };
 
 		iptr[0] = vpos;
 		iptr[1] = vpos + 1;

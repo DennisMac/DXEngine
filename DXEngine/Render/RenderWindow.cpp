@@ -1,6 +1,9 @@
 
 #include "Precomp.h"
 #include "RenderSubsystem.h"
+#ifdef DXE_OPENXR
+#include "VR/OpenXRSystem.h"
+#endif
 #include "RenderDevice/RenderDevice.h"
 #include "GameWindow.h"
 #include "VM/ScriptCall.h"
@@ -222,6 +225,11 @@ void RenderSubsystem::DrawWindow(UWindow* window, float offsetX, float offsetY)
 	const ClipRect& clip = window->winClipRect();
 	if (!window->bIsVisible() || clip.clipWidth <= 0.0f || clip.clipHeight <= 0.0f)
 		return;
+#ifdef DXE_OPENXR
+	// Hide the head-locked 2D HUD crosshair in VR (aiming uses the 6DoF 3D weapon & laser sight)
+	if (OpenXRSystem::Get().IsActive() && window->IsA("Crosshair"))
+		return;
+#endif
 
 	offsetX += window->UsedX;
 	offsetY += window->UsedY;

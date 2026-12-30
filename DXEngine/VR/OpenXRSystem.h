@@ -16,6 +16,7 @@
 
 #include <vector>
 #include <string>
+#include <map>
 
 class VulkanRenderDevice;
 class Engine;
@@ -91,11 +92,23 @@ public:
 	bool IsLaserOnActor() const { return LastLaserOnActor; }
 	void PulseHaptics(bool rightHand, float amplitude, int64_t durationNs, float frequencyHz = XR_FREQUENCY_UNSPECIFIED);
 
-	// B-button VR Control Palette & Virtual Keyboard overlay
+	// B-button VR Control Palette, Virtual Keyboard & Weapon Align calibrator
+	struct VrWeaponAlign
+	{
+		float YawDeg = 5.0f;
+		float PitchDeg = -5.0f;
+		float OffFwd = 1.0f;
+		float OffRight = 1.5f;
+		float OffUp = -6.5f;
+	};
 	bool IsPaletteOpen() const { return VrPaletteOpen; }
 	bool IsKeyboardOpen() const { return VrKeyboardOpen; }
+	bool IsWeaponAlignOpen() const { return VrWeaponAlignOpen; }
 	bool IsOverlayOpen() const { return VrPaletteOpen || VrKeyboardOpen; }
+	bool IsWeaponPreviewActive() const { return (InGameplay || VrWeaponAlignOpen) && BodyYawInitialized; }
 	float GetHudOpacity() const { return HudOpacity; }
+	void SetActiveWeaponClass(const std::string& className);
+	VrWeaponAlign GetWeaponAlign(const std::string& className) const;
 	void DrawOverlay(RenderSubsystem* render, Engine* engine);
 
 	// Converts an OpenXR pose (right-handed Y-up, -Z forward, meters) into
@@ -131,6 +144,8 @@ private:
 	bool PrevBeltUp = false;
 	bool PrevBeltDown = false;
 	bool PrevUiOpen = false;
+	bool CrouchToggled = false;
+	bool PrevCrouchKeyDown = false;
 	bool SnapTurnEnabled = true;
 	bool SnapTurnLatched = false;
 	float CursorRemX = 0.0f;
@@ -205,12 +220,18 @@ private:
 	bool LastLaserOnActor = false;
 	vec3 LastLaserEnd = vec3(0.0f);
 
-	// VR Control Palette (B button in gameplay) & Virtual Keyboard (Y in UI or Keyboard tab)
+	// VR Control Palette (B button in gameplay), Virtual Keyboard & Weapon Align calibrator
 	bool VrPaletteOpen = false;
 	bool VrPalettePausedGame = false;
 	bool VrKeyboardOpen = false;
 	bool VrKeyboardShift = false;
+	bool VrWeaponAlignOpen = false;
 	float HudOpacity = 0.35f;
+	std::string ActiveWeaponClass;
+	std::string LastEquippedItemName;
+	std::map<std::string, VrWeaponAlign> WeaponAlignOverrides;
+	static VrWeaponAlign DefaultWeaponAlignFor(const std::string& className);
+	VrWeaponAlign& EditActiveWeaponAlign();
 	float OverlayCursorX = 640.0f;
 	float OverlayCursorY = 480.0f;
 	bool PrevOverlayClick = false;

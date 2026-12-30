@@ -14,6 +14,7 @@
 #include "Packages/Engine/UConsole.h"
 #include "Packages/Engine/UViewport.h"
 #include "Packages/Engine/Actors/Pawn/UPlayerPawn.h"
+#include "Packages/DeusEx/UDeusExPlayer.h"
 #include "Packages/Engine/Actors/Info/ULevelInfo.h"
 #include "Packages/Engine/Resources/UPalette.h"
 #include "Packages/Engine/Resources/Level/UModel.h"
@@ -174,15 +175,15 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 					DrawScene();
 					// 3D laser sight from the right Touch controller (stops on walls/items,
 					// turns bright gold when pointing directly at an interactive actor/pickup)
-					if (xr.IsGameplayActive() && xr.HasRightAimPose())
+					if (xr.IsWeaponPreviewActive() && xr.HasRightAimPose())
 					{
 						vec3 handOffset(0.0f);
 						Coords handCoords;
 						Rotator handRot;
 						OpenXRSystem::PoseToUE1Coords(xr.GetRightAimPose(), baseYaw, handOffset, handCoords, handRot);
 						vec3 handStart = baseCamLoc + handOffset;
-						vec3 handEnd = xr.HasLaserHit() ? xr.GetLaserEnd() : (handStart + handCoords.XAxis * 600.0f);
-						vec4 beamColor = xr.IsLaserOnActor() ? vec4(1.0f, 0.90f, 0.20f, 1.0f) : vec4(0.15f, 0.95f, 0.85f, 1.0f);
+						vec3 handEnd = (!xr.IsWeaponAlignOpen() && xr.HasLaserHit()) ? xr.GetLaserEnd() : (handStart + handCoords.XAxis * 600.0f);
+						vec4 beamColor = (!xr.IsWeaponAlignOpen() && xr.IsLaserOnActor()) ? vec4(1.0f, 0.90f, 0.20f, 1.0f) : vec4(0.15f, 0.95f, 0.85f, 1.0f);
 						Device->SetSceneNode(&MainView);
 						Device->Draw3DLine(&MainView, beamColor, 0, handStart, handEnd);
 					}
@@ -260,9 +261,17 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 					MainView.Projection = mat4::frustum(tanL, tanR, -tanU, -tanD, 1.0f, 32768.0f, handedness::left, clipzrange::zero_positive_w);
 				}
 
+				UDeusExPlayer* dxp = UObject::TryCast<UDeusExPlayer>(vrViewer);
+				bool savedCrosshair = dxp ? (bool)dxp->bCrosshairVisible() : false;
+				if (dxp)
+					dxp->bCrosshairVisible() = false;
+
 				if (engine->console->bNoDrawWorld() == false)
 					PostRenderFlash();
 				PostRender();
+
+				if (dxp)
+					dxp->bCrosshairVisible() = savedCrosshair;
 				if (xr.IsOverlayOpen())
 					xr.DrawOverlay(this, engine);
 

@@ -95,7 +95,13 @@ void RenderSubsystem::RenderOverlays()
 void RenderSubsystem::PostRender()
 {
 	Device->SetSceneNode(&Canvas.Frame);
+#ifdef DXE_OPENXR
+	// In VR gameplay, skip PlayerPawn::PostRender so weapons (e.g. Sniper Rifle)
+	// do not draw a head-locked 2D canvas crosshair over the 6DoF 3D weapon & laser
+	if (engine->viewport->Actor() && !OpenXRSystem::Get().IsGameplayActive())
+#else
 	if (engine->viewport->Actor())
+#endif
 		CallEvent(engine->viewport->Actor(), EventName::PostRender, { ExpressionValue::ObjectValue(engine->canvas) });
 	CallEvent(engine->console, EventName::PostRender, { ExpressionValue::ObjectValue(engine->canvas) });
 	// Galaxy's ASTAT overlay, after the console's PostRender and before the
@@ -414,22 +420,37 @@ void RenderSubsystem::DrawActor(UActor* actor, bool ClearZ, bool hideAfter, cons
 #ifdef DXE_OPENXR
 	vec3 savedLoc = actor->Location();
 	bool attachedToHand = false;
-	if (InRenderOverlays && !constrain && OpenXRSystem::Get().IsGameplayActive() && OpenXRSystem::Get().HasRightAimPose())
+	auto& xr = OpenXRSystem::Get();
+	if (InRenderOverlays && !constrain && xr.IsWeaponPreviewActive() && xr.HasRightAimPose())
 	{
+		std::string weaponCls = UObject::GetUClassName(actor).ToString();
+		xr.SetActiveWeaponClass(weaponCls);
+		auto align = xr.GetWeaponAlign(weaponCls);
+
 		vec3 handOffset(0.0f);
 		Coords handCoords;
 		Rotator handRot;
-		OpenXRSystem::PoseToUE1Coords(OpenXRSystem::Get().GetRightAimPose(), VrBaseYawUE, handOffset, handCoords, handRot);
-		// Rotate +7 degrees to the right around hand Up so Deus Ex's flat-screen
-		// weapon models align straight with the Touch controller & laser sight
-		const float yawCorr = radians(7.0f);
+		OpenXRSystem::PoseToUE1Coords(xr.GetRightAimPose(), VrBaseYawUE, handOffset, handCoords, handRot);
+		// Apply per-weapon VR alignment (yaw around hand Up, pitch around hand Right)
+		const float yawCorr = radians(align.YawDeg);
 		const float cy = std::cos(yawCorr), sy = std::sin(yawCorr);
 		vec3 corrX = handCoords.XAxis * cy + handCoords.YAxis * sy;
 		vec3 corrY = -handCoords.XAxis * sy + handCoords.YAxis * cy;
 		handCoords.XAxis = normalize(corrX);
 		handCoords.YAxis = normalize(corrY);
+
+		const float pitchCorr = radians(align.PitchDeg);
+		const float cp = std::cos(pitchCorr), sp = std::sin(pitchCorr);
+		vec3 pX = handCoords.XAxis * cp + handCoords.ZAxis * sp;
+		vec3 pZ = -handCoords.XAxis * sp + handCoords.ZAxis * cp;
+		handCoords.XAxis = normalize(pX);
+		handCoords.ZAxis = normalize(pZ);
+
 		// Place the 3D weapon grip directly at the tracked right Touch controller
-		actor->Location() = VrBaseCamLoc + handOffset + handCoords.XAxis * 2.0f - handCoords.ZAxis * 1.5f;
+		actor->Location() = VrBaseCamLoc + handOffset
+			+ handCoords.XAxis * align.OffFwd
+			+ handCoords.YAxis * align.OffRight
+			+ handCoords.ZAxis * align.OffUp;
 		vismesh.UseCustomRotation = true;
 		vismesh.CustomRotation = handCoords;
 		attachedToHand = true;
