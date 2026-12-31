@@ -1,6 +1,9 @@
 
 #include "Precomp.h"
 #include "UActor.h"
+#ifdef DXE_OPENXR
+#include "VR/OpenXRSystem.h"
+#endif
 #include "VM/ScriptCall.h"
 #include "Packages/Engine/Actors/Decoration/UDecoration.h"
 #include "Packages/Engine/Actors/Info/ULevelInfo.h"
@@ -195,10 +198,20 @@ bool UPawn::DeusExLadder(float deltaTime)
 	CallEvent(this, "WalkTexture", { ExpressionValue::ObjectValue(texture), ExpressionValue::VectorValue(hitLocation), ExpressionValue::VectorValue(hit.Normal) });
 	if (Acceleration() != vec3(0.0f))
 	{
-		Rotator view = ViewRotation();
-		view.Pitch += view.Pitch >= 0 ? 6144 : -6144;
 		bIsWalking() = true;
-		Velocity().z = GroundSpeed() * Coords::Rotation(view).XAxis.z * 0.5f;
+#ifdef DXE_OPENXR
+		if (OpenXRSystem::Get().IsGameplayActive())
+		{
+			float dir = OpenXRSystem::Get().GetVrLadderClimbDir();
+			Velocity().z = GroundSpeed() * dir * 0.45f;
+		}
+		else
+#endif
+		{
+			Rotator view = ViewRotation();
+			view.Pitch += view.Pitch >= 0 ? 6144 : -6144;
+			Velocity().z = GroundSpeed() * Coords::Rotation(view).XAxis.z * 0.5f;
+		}
 	}
 	DeusExPhysFlying(deltaTime);
 	if (Acceleration() == vec3(0.0f))

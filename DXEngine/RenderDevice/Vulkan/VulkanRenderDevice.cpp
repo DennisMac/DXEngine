@@ -1550,7 +1550,7 @@ void VulkanRenderDevice::DrawPresentTexture(int width, int height)
 }
 
 #ifdef DXE_OPENXR
-void VulkanRenderDevice::PresentToOpenXR(VkImage dstImage, VkFramebuffer dstFB, int dstWidth, int dstHeight, bool alphaClear, float uvScaleX, float uvScaleY, float minAlpha, float hudOpacity)
+void VulkanRenderDevice::PresentToOpenXR(VkImage dstImage, VkFramebuffer dstFB, int dstWidth, int dstHeight, bool alphaClear, float uvScaleX, float uvScaleY, float minAlpha, float hudOpacity, bool scopeVignette)
 {
 	DrawBatch(Commands->GetDrawCommands());
 	Commands->GetDrawCommands()->endRenderPass();
@@ -1558,7 +1558,9 @@ void VulkanRenderDevice::PresentToOpenXR(VkImage dstImage, VkFramebuffer dstFB, 
 	BlitSceneToPostprocess();
 
 	PresentPushConstants pushconstants = GetPresentPushConstants();
-	int vrFlags = (alphaClear ? 1 : 0) | (OpenXRSystem::Get().GetSwapchainFormat() == VK_FORMAT_R8G8B8A8_SRGB ? 2 : 0);
+	int vrFlags = (alphaClear ? 1 : 0) |
+		(OpenXRSystem::Get().GetSwapchainFormat() == VK_FORMAT_R8G8B8A8_SRGB ? 2 : 0) |
+		(scopeVignette ? 4 : 0);
 	pushconstants.Padding = (float)vrFlags;
 	pushconstants.VrParams = vec4(uvScaleX, uvScaleY, minAlpha, hudOpacity);
 	int presentShader = 0;

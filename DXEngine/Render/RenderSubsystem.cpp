@@ -161,14 +161,19 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 					UseCustomCameraCoords = true;
 					CustomCameraToWorld = camToWorld;
 					UseOpenXRFov = true;
-					OpenXRFovLeft = view.fov.angleLeft;
-					OpenXRFovRight = view.fov.angleRight;
-					OpenXRFovUp = view.fov.angleUp;
-					OpenXRFovDown = view.fov.angleDown;
+					float vrZoom = xr.GetVrZoomFactor();
+					float fovL = (vrZoom > 1.01f) ? std::atan(std::tan(view.fov.angleLeft)  / vrZoom) : view.fov.angleLeft;
+					float fovR = (vrZoom > 1.01f) ? std::atan(std::tan(view.fov.angleRight) / vrZoom) : view.fov.angleRight;
+					float fovU = (vrZoom > 1.01f) ? std::atan(std::tan(view.fov.angleUp)    / vrZoom) : view.fov.angleUp;
+					float fovD = (vrZoom > 1.01f) ? std::atan(std::tan(view.fov.angleDown)  / vrZoom) : view.fov.angleDown;
+					OpenXRFovLeft = fovL;
+					OpenXRFovRight = fovR;
+					OpenXRFovUp = fovU;
+					OpenXRFovDown = fovD;
 
 					Device->OverrideRenderWidth = eyeW;
 					Device->OverrideRenderHeight = eyeH;
-					Device->SetOpenXRFov(true, view.fov.angleLeft, view.fov.angleRight, view.fov.angleUp, view.fov.angleDown);
+					Device->SetOpenXRFov(true, fovL, fovR, fovU, fovD);
 
 					Device->Lock(vec4(flashScale, 0.0f), vec4(flashFog, 0.0f), vec4(0.0f, 0.0f, 0.0f, 1.0f));
 					FrameInProgress = true;
@@ -189,11 +194,54 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
 						Device->SetSceneNode(&MainView);
 						Device->Draw3DLine(&MainView, beamColor, 0, handStart, handEnd);
 					}
-					RenderOverlays();
+					if (!xr.IsVrZoomActive())
+						RenderOverlays();
 					Device->TakeBloom();
 					Device->EndFlash();
 
-					vkDev->PresentToOpenXR(eyeImg, eyeFB, eyeW, eyeH, false);
+					if (xr.IsVrZoomActive())
+					{
+						// Circular scope/binocular vignette (diameter = 1/4 display height -> radius 0.125):
+						// - Binoculars: fixed on each eye's exact optical axis (zero double vision).
+						// - Sniper / scoped weapon: centered on where the 3D laser/gun is aimed,
+						//   clamped inside [0.08..0.92] so it never leaves the display if misaligned.
+						float tL = std::tan(fovL), tR = std::tan(fovR);
+						float tU = std::tan(fovU), tD = std::tan(fovD);
+						float cx = (-tL) / std::max(tR - tL, 1e-4f);
+						float cy = ( tU) / std::max(tU - tD, 1e-4f);
+						if (xr.IsScopeZoomActive() && xr.HasRightAimPose())
+						{
+							vec3 handOffset(0.0f);
+							Coords handCoords;
+							Rotator handRot;
+							OpenXRSystem::PoseToUE1Coords(xr.GetRightAimPose(), baseYaw, handOffset, handCoords, handRot);
+							vec3 handStart = baseCamLoc + handOffset;
+							vec3 aimTarget = xr.HasLaserHit() ? xr.GetLaserEnd() : (handStart + handCoords.XAxis * 2048.0f);
+							vec4 viewPt = MainView.WorldToView * vec4(aimTarget, 1.0f);
+							if (viewPt.z > 1.0f)
+							{
+								vec4 clipPt = MainView.Projection * viewPt;
+								if (std::abs(clipPt.w) > 1e-5f)
+								{
+									float aimU = 0.5f * (clipPt.x / clipPt.w + 1.0f);
+									float aimV = 0.5f * (clipPt.y / clipPt.w + 1.0f);
+									cx = clamp(aimU, 0.08f, 0.92f);
+									cy = clamp(aimV, 0.08f, 0.92f);
+								}
+							}
+							else
+							{
+								cx = (viewPt.x >= 0.0f) ? 0.92f : 0.08f;
+								cy = (viewPt.y >= 0.0f) ? 0.92f : 0.08f;
+							}
+						}
+						float eyeAspect = (float)eyeW / (float)std::max(eyeH, 1);
+						vkDev->PresentToOpenXR(eyeImg, eyeFB, eyeW, eyeH, false, cx, cy, 0.125f, eyeAspect, true);
+					}
+					else
+					{
+						vkDev->PresentToOpenXR(eyeImg, eyeFB, eyeW, eyeH, false);
+					}
 					FrameInProgress = false;
 					xr.ReleaseEye(eye);
 					renderedEyes = true;

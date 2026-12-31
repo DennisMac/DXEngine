@@ -314,12 +314,21 @@ std::string FileResource::readAllText(const std::string& filename)
 
 			void main()
 			{
-				vec2 uv = texCoord * VrParams.xy;
-				vec4 src = texture(texSampler, uv);
-				vec3 color = gammaCorrect(colorCorrect(src.rgb));
 				int vrFlags = int(Padding + 0.5f);
 				bool alphaMask = (vrFlags & 1) != 0;
 				bool srgbTarget = (vrFlags & 2) != 0;
+				bool scopeVignette = (vrFlags & 4) != 0;
+				vec2 uv = scopeVignette ? texCoord : (texCoord * VrParams.xy);
+				vec4 src = texture(texSampler, uv);
+				vec3 color = gammaCorrect(colorCorrect(src.rgb));
+				if (scopeVignette)
+				{
+					vec2 d = texCoord - VrParams.xy;
+					d.x *= VrParams.w; // aspect ratio so aperture is a true circle
+					float r = VrParams.z;
+					float mask = 1.0f - smoothstep(r - 0.008f, r + 0.008f, length(d));
+					color *= mask;
+				}
 				float outAlpha = 1.0f;
 				if (alphaMask)
 				{

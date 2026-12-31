@@ -83,8 +83,9 @@ public:
 	VkFormat GetSwapchainFormat() const { return SwapchainFormat; }
 
 	const XrView& GetEyeView(int eye) const { return Views[eye]; }
-	bool HasRightAimPose() const { return LeftHandedMode ? LeftAimValid : RightAimValid; }
-	const XrPosef& GetRightAimPose() const { return LeftHandedMode ? LeftAimPose : RightAimPose; }
+	bool HasRightAimPose() const { return TwoHandAimActive || (LeftHandedMode ? LeftAimValid : RightAimValid); }
+	const XrPosef& GetRightAimPose() const { return TwoHandAimActive ? TwoHandAimPose : (LeftHandedMode ? LeftAimPose : RightAimPose); }
+	bool IsTwoHandActive() const { return TwoHandAimActive; }
 	bool IsLeftHanded() const { return LeftHandedMode; }
 	bool IsGameplayActive() const { return InGameplay && BodyYawInitialized; }
 	int GetBodyYawUE() const { return VrBodyYawUE; }
@@ -109,6 +110,10 @@ public:
 	bool IsWeaponPreviewActive() const { return (InGameplay || VrWeaponAlignOpen) && BodyYawInitialized; }
 	float GetHudOpacity() const { return HudOpacity; }
 	bool IsHudAutoHide() const { return HudAutoHide; }
+	bool IsVrZoomActive() const { return VrZoomActive; }
+	bool IsScopeZoomActive() const { return GestureScopeActive; }
+	float GetVrZoomFactor() const { return VrZoomActive ? 4.0f : 1.0f; }
+	float GetVrLadderClimbDir() const { return VrLadderClimbDir; }
 	float GetEffectiveHudOpacity(bool uiOrDialogOpen) const;
 	void NotifyHudActivity(float seconds = 4.0f);
 	float GetHeightOffsetUU() const { return SeatedHeightOffsetM * 52.5f; }
@@ -152,7 +157,10 @@ private:
 	bool PrevUiOpen = false;
 	bool CrouchToggled = false;
 	bool PrevCrouchKeyDown = false;
+	bool PhysicalCrouchEnabled = false;
+	bool PhysCrouching = false;
 	bool SnapTurnEnabled = true;
+	int SnapTurnDeg = 30;
 	bool SnapTurnLatched = false;
 	float CursorRemX = 0.0f;
 	float CursorRemY = 0.0f;
@@ -220,6 +228,9 @@ private:
 	bool LeftAimValid = false;
 	XrPosef RightAimPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
 	bool RightAimValid = false;
+	XrPosef TwoHandAimPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+	bool TwoHandAimActive = false;
+	bool PrevTwoHandActive = false;
 	bool ActionsReady = false;
 
 	// Decoupled VR body yaw (Snap/Smooth turn) vs 6DoF right-hand aim
@@ -238,6 +249,11 @@ private:
 	bool VrWeaponAlignOpen = false;
 	float HudOpacity = 0.35f;
 	bool HudAutoHide = false;
+	bool VrZoomActive = false;
+	float VrLadderClimbDir = 0.0f;
+	bool GestureScopeActive = false;
+	bool GestureBinocsActive = false;
+	float GestureCooldown = 0.0f;
 	float HudRevealTimer = 0.0f;
 	int64_t LastFrameTimeNs = 0;
 	std::string PrevHudInHandName;
